@@ -34,7 +34,10 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	"k8s.io/perf-tests/clusterloader2/pkg/config"
@@ -51,11 +54,14 @@ const (
 	namespace                    = "monitoring"
 	storageClass                 = "ssd"
 	checkPrometheusReadyInterval = 30 * time.Second
+	crdEstablishedTimeout        = 30 * time.Second
+	crdEstablishedCheckInterval  = 1 * time.Second
 	numK8sClients                = 1
 	monitoringServiceAccount     = "monitoringserviceaccount"
 	secretName                   = "prometheus-token"
 
 	// All paths here are relative to manifests dir.
+	crdManifests                 = "0prometheus-operator-0*CustomResourceDefinition.yaml"
 	coreManifests                = "*.yaml"
 	defaultServiceMonitors       = "default/*.yaml"
 	kubeStateMetricsManifests    = "exporters/kube-state-metrics/*.yaml"
@@ -292,6 +298,12 @@ func (pc *Controller) SetUpPrometheusStack() error {
 	if err := client.DeleteStorageClass(rootClusterClientSet, storageClass); err != nil {
 		return err
 	}
+	if err := pc.applyDefaultManifests(crdManifests); err != nil {
+		return err
+	}
+	if err := waitForCRDsEstablished(context.TODO(), pc.framework.GetDynamicClients().GetClient(), prometheusCRDs, crdEstablishedCheckInterval, crdEstablishedTimeout); err != nil {
+		return err
+	}
 	if err := pc.applyDefaultManifests(coreManifests); err != nil {
 		return err
 	}
@@ -413,6 +425,61 @@ func (pc *Controller) applyDefaultManifests(manifestGlob string) error {
 func (pc *Controller) applyManifests(path, manifestGlob string) error {
 	return pc.framework.ApplyTemplatedManifests(
 		os.DirFS(path), manifestGlob, pc.templateMapping, client.Retry(apierrs.IsNotFound))
+}
+
+var (
+	crdGVR = schema.GroupVersionResource{
+		Group:    "apiextensions.k8s.io",
+		Version:  "v1",
+		Resource: "customresourcedefinitions",
+	}
+	prometheusCRDs = []string{
+		"alertmanagerconfigs.monitoring.coreos.com",
+		"alertmanagers.monitoring.coreos.com",
+		"podmonitors.monitoring.coreos.com",
+		"probes.monitoring.coreos.com",
+		"prometheuses.monitoring.coreos.com",
+		"prometheusrules.monitoring.coreos.com",
+		"servicemonitors.monitoring.coreos.com",
+		"thanosrulers.monitoring.coreos.com",
+	}
+)
+
+func isCRDEstablished(obj *unstructured.Unstructured) bool {
+	conditions, found, err := unstructured.NestedSlice(obj.Object, "status", "conditions")
+	if err != nil || !found {
+		return false
+	}
+	for _, c := range conditions {
+		if cm, ok := c.(map[string]interface{}); ok && cm["type"] == "Established" && cm["status"] == "True" {
+			return true
+		}
+	}
+	return false
+}
+
+func waitForCRDsEstablished(ctx context.Context, dynamicClient dynamic.Interface, crdNames []string, interval, timeout time.Duration) error {
+	klog.V(2).Infof("Waiting for %d Prometheus CRDs to be Established...", len(crdNames))
+	var lastReason string
+	err := wait.PollUntilContextTimeout(ctx, interval, timeout, true, func(ctx context.Context) (bool, error) {
+		for _, name := range crdNames {
+			obj, err := dynamicClient.Resource(crdGVR).Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				lastReason = fmt.Sprintf("getting CRD %s: %v", name, err)
+				return false, nil
+			}
+			if !isCRDEstablished(obj) {
+				lastReason = fmt.Sprintf("CRD %s is not yet Established", name)
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		return fmt.Errorf("timed out waiting for Prometheus CRDs to be established (%s): %w", lastReason, err)
+	}
+	klog.V(2).Infof("All %d Prometheus CRDs are Established", len(crdNames))
+	return nil
 }
 
 // In a Kubemark environment, Prometheus runs in the root cluster, while the simulated nodes reside in a separate test cluster.
@@ -699,6 +766,14 @@ func dumpAdditionalLogsOnPrometheusSetupFailure(k8sClient kubernetes.Interface) 
 	if err != nil {
 		klog.Warningf("Error while listing monitoring/%s events: %v", svcName, err)
 		return
+	}
+	if len(list.Items) == 0 {
+		klog.V(2).Infof("No events for monitoring/%s, dumping all events in namespace %s...", svcName, namespace)
+		list, err = k8sClient.CoreV1().Events(namespace).List(context.TODO(), metav1.ListOptions{})
+		if err != nil {
+			klog.Warningf("Error while listing events in namespace %s: %v", namespace, err)
+			return
+		}
 	}
 	s, err := json.MarshalIndent(list, "" /*=prefix*/, "  " /*=indent*/)
 	if err != nil {

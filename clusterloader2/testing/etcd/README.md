@@ -35,13 +35,15 @@ make test-local STORAGE_CLASS=standard
 ```
 
 After loading the client image, use `make test STORAGE_CLASS=standard` to run without rebuilding it.
-Recreate the cluster between independent runs to remove data and resources from the previous test.
 
 ## Results and cleanup
 
 ClusterLoader2 writes measurement reports to `report/` in this directory.
 The [measurement definitions](modules/measurements.yaml) contain the Prometheus queries.
-Prometheus stays deployed after the test.
+
+After a successful run, ClusterLoader2 deletes the test namespace, including the benchmark etcd cluster, writer pods, and PVCs.
+The kind cluster, Prometheus, and etcd-operator remain for the next run.
+Failed or interrupted cleanup can leave test resources behind.
 
 Copy any reports that you want to keep before cleanup.
 Run this command from `clusterloader2/testing/etcd`:

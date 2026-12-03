@@ -7,6 +7,13 @@ ClusterLoader2 collects throughput, latency, storage, and resource measurements 
 
 Install Docker, kind, kubectl, make, and the Go version required by [clusterloader2/go.mod](../../go.mod).
 Start Docker before creating the cluster.
+On macOS with Colima, run:
+
+```sh
+colima start --cpu 8 --memory 16
+```
+
+If the default kind cluster already exists, skip `make cluster`.
 Run these commands from the `perf-tests` repository root:
 
 ```sh
@@ -25,7 +32,7 @@ The kind nodes share the Docker host, so this run does not isolate clients and s
 
 The defaults in [config.yaml](config.yaml) use one etcd member, 150,000 keys, and ten writers at 100 QPS each.
 The measurement period lasts 15 minutes after initialization.
-Pass `CL2_ETCD_*` environment variables to override the scenario, for example:
+For a one-minute smoke test, pass `CL2_ETCD_*` environment variables to override the scenario:
 
 ```sh
 CL2_ETCD_KEY_COUNT=10000 \
@@ -34,7 +41,25 @@ CL2_ETCD_BENCHMARK_DURATION=1m \
 make test-local STORAGE_CLASS=standard
 ```
 
+For compaction measurements, use a longer duration than the default 90-second compaction interval.
 After loading the client image, use `make test STORAGE_CLASS=standard` to run without rebuilding it.
+
+## Repeat the same workload
+
+To repeat a custom workload, export the same `CL2_ETCD_*` values before the loop.
+Values set only for an earlier command do not carry over.
+Without overrides, the loop uses the defaults in `config.yaml`.
+Run it from `clusterloader2/testing/etcd` after loading the client image:
+
+```sh
+batch=$(date +%Y%m%d-%H%M%S)
+for run in 1 2 3; do
+  make test STORAGE_CLASS=standard REPORT_DIR="./report/${batch}-${run}" || break
+done
+```
+
+Each run creates a fresh benchmark etcd cluster and saves reports in a separate directory.
+The loop reuses the kind cluster and client image.
 
 ## Results and cleanup
 

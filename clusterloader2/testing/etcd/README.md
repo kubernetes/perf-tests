@@ -30,22 +30,11 @@ The kind nodes share the Docker host, so this run does not isolate clients and s
 
 ## Repeat the same workload
 
-Each run creates a fresh etcd cluster and initializes its data.
-The kind cluster and client image are reused.
-
-To repeat a custom workload, export the same `CL2_ETCD_*` values before the loop.
-Values set only for an earlier command do not carry over.
-Without overrides, the loop uses the defaults in `config.yaml`.
-Run it from `clusterloader2/testing/etcd` after loading the client image:
+Run again with a fresh etcd cluster:
 
 ```sh
-batch=$(date +%Y%m%d-%H%M%S)
-for run in 1 2 3; do
-  make test STORAGE_CLASS=standard REPORT_DIR="./report/${batch}-${run}" || break
-done
+make test STORAGE_CLASS=standard
 ```
-
-Each run saves reports in a separate directory.
 
 ## Change the workload
 

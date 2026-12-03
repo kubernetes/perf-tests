@@ -41,6 +41,8 @@ After loading the client image, use `make test STORAGE_CLASS=standard` to run wi
 ClusterLoader2 writes measurement reports to `report/` in this directory.
 The [measurement definitions](modules/measurements.yaml) contain the Prometheus queries.
 
+TBD: Document local [PerfDash](../../../perfdash/README.md) comparisons across repeated runs of the same workload.
+
 After a successful run, ClusterLoader2 deletes the test namespace, including the benchmark etcd cluster, writer pods, and PVCs.
 The kind cluster, Prometheus, and etcd-operator remain for the next run.
 Failed or interrupted cleanup can leave test resources behind.

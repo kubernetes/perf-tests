@@ -30,10 +30,10 @@ The kind nodes share the Docker host, so this run does not isolate clients and s
 
 ## Repeat the same workload
 
-Run again with a fresh etcd cluster:
+Run again with a fresh etcd cluster and a separate report directory:
 
 ```sh
-make test STORAGE_CLASS=standard
+make test STORAGE_CLASS=standard REPORT_DIR=./report/run-2
 ```
 
 ## Change the workload

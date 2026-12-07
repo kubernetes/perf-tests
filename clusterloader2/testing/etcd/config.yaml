@@ -18,6 +18,7 @@
 {{$defragInterval := DefaultParam .CL2_ETCD_DEFRAG_INTERVAL "0s"}}
 {{$keyPrefix := DefaultParam .CL2_ETCD_KEY_PREFIX "/registry/pods/default/pod-"}}
 {{$duration := DefaultParam .CL2_ETCD_BENCHMARK_DURATION "15m"}}
+{{$endpoints := DefaultParam .CL2_ETCD_ENDPOINTS "http://etcd-cluster-0:2379"}}
 
 name: etcd-write-throughput
 namespace:
@@ -47,6 +48,7 @@ steps:
   module:
     path: modules/init/config.yaml
     params:
+      endpoints: "{{$endpoints}}"
       qps: {{$initQps}}
       keyCount: {{$keyCount}}
       payloadType: {{$payloadType}}
@@ -60,6 +62,7 @@ steps:
     params:
       action: create
       replicas: {{$writerReplicas}}
+      endpoints: "{{$endpoints}}"
       qps: {{$writerQps}}
       keyCount: {{$keyCount}}
       payloadType: {{$payloadType}}

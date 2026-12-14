@@ -21,9 +21,12 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -187,9 +190,8 @@ func RecordFirstSuccessfulRequest(target *TargetSpec, stopChan chan os.Signal, s
 		return
 	}
 
-	request := fmt.Sprintf("curl --connect-timeout %d %s:%d", requestTimeoutSeconds, target.IP, target.Port)
-	command := []string{"sh", "-c", "-x", request}
-	klog.Infof("Sending requests %q", request)
+	command := curlCommand(target.IP, target.Port)
+	klog.Infof("Sending requests %q", strings.Join(command, " "))
 
 	for {
 		select {
@@ -208,6 +210,13 @@ func RecordFirstSuccessfulRequest(target *TargetSpec, stopChan chan os.Signal, s
 		successFunc(target, time.Now())
 		return
 	}
+}
+
+// curlCommand returns the curl command for a target. JoinHostPort puts an IPv6
+// address in brackets, and -g stops curl from reading the brackets as a URL
+// glob.
+func curlCommand(ip string, port int) []string {
+	return []string{"curl", "-g", "--connect-timeout", strconv.Itoa(requestTimeoutSeconds), net.JoinHostPort(ip, strconv.Itoa(port))}
 }
 
 // NewK8sClient returns a K8s client for the K8s cluster where this application

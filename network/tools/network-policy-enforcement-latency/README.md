@@ -147,8 +147,8 @@ pods to it.\
 This is needed because there will be Egress network policies affecting test
 client pods, which means all connections that are not specified in network
 policies will be denied.\
-Replace the `{{.kubeAPIServerIP}}` field in `permissions.yaml` file with the
-endpoint's IP address.
+Replace the `{{.kubeAPIServerCIDR}}` field in `permissions.yaml` file with the
+endpoint's IP address and a `/32` prefix for IPv4 or a `/128` prefix for IPv6.
 
 ```
 kubectl get endpoints --namespace default kubernetes

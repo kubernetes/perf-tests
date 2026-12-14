@@ -20,6 +20,7 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/perf-tests/clusterloader2/pkg/measurement"
 	measurementutil "k8s.io/perf-tests/clusterloader2/pkg/measurement/util"
 	"k8s.io/perf-tests/clusterloader2/pkg/util"
+	netutils "k8s.io/utils/net"
 )
 
 /*
@@ -111,6 +113,8 @@ type networkPolicyEnforcementMeasurement struct {
 	// testClientNodeSelectorValue is value key for the node label on which the
 	// test client pods should run.
 	testClientNodeSelectorValue string
+	// isIPv6 is true if the primary IP family of the cluster is IPv6.
+	isIPv6 bool
 }
 
 // Execute - Available actions:
@@ -197,6 +201,14 @@ func (nps *networkPolicyEnforcementMeasurement) initializeMeasurement(config *me
 
 	nps.framework = config.ClusterFramework
 	nps.k8sClient = config.ClusterFramework.GetClientSets().GetClient()
+
+	// The kubernetes Service is single-stack in the primary IP family of the
+	// cluster.
+	svc, err := nps.k8sClient.CoreV1().Services(corev1.NamespaceDefault).Get(context.TODO(), "kubernetes", metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to get kubernetes Service: %v", err)
+	}
+	nps.isIPv6 = netutils.IsIPv6String(svc.Spec.ClusterIP)
 
 	namespaceList, err := nps.k8sClient.CoreV1().Namespaces().List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
@@ -370,11 +382,15 @@ func (nps *networkPolicyEnforcementMeasurement) createPolicyAllowAPIServer() err
 	}
 
 	kubeAPIServerIP := endpoints.Subsets[0].Addresses[0].IP
+	kubeAPIServerCIDR := kubeAPIServerIP + "/32"
+	if netutils.IsIPv6String(kubeAPIServerIP) {
+		kubeAPIServerCIDR = kubeAPIServerIP + "/128"
+	}
 	templateMap := map[string]interface{}{
-		"Name":            policyName,
-		"Namespace":       nps.testClientNamespace,
-		"TestClientLabel": netPolicyTestClientName,
-		"kubeAPIServerIP": kubeAPIServerIP,
+		"Name":              policyName,
+		"Namespace":         nps.testClientNamespace,
+		"TestClientLabel":   netPolicyTestClientName,
+		"kubeAPIServerCIDR": kubeAPIServerCIDR,
 	}
 
 	if err := nps.framework.ApplyTemplatedManifests(manifestsFS, policyEgressApiserverFilePath, templateMap); err != nil {
@@ -453,7 +469,7 @@ func (nps *networkPolicyEnforcementMeasurement) createLoadPolicies(config *measu
 
 	for nsIdx, ns := range nps.targetNamespaces {
 		octet := nsIdx % 256
-		baseCidr := fmt.Sprintf("10.0.%d.0/24", octet)
+		baseCidr := getBaseCIDR(octet, nps.isIPv6)
 
 		for depIdx := 0; depIdx < policiesPerNs; depIdx++ {
 			// This will be the same as "small-deployment-0".."small-deployment-50",
@@ -551,4 +567,13 @@ func (nps *networkPolicyEnforcementMeasurement) Dispose() {
 	if err := nps.cleanUp(); err != nil {
 		klog.Errorf("Failed to clean up, error: %v", err)
 	}
+}
+
+// getBaseCIDR returns the CIDR used by the load policies of a namespace.
+func getBaseCIDR(octet int, isIPv6 bool) string {
+	if isIPv6 {
+		// String() returns the canonical form, e.g. "fd00:10::/64" for octet 0.
+		return netip.MustParsePrefix(fmt.Sprintf("fd00:10:0:%x::/64", octet)).String()
+	}
+	return fmt.Sprintf("10.0.%d.0/24", octet)
 }

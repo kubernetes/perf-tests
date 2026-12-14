@@ -49,4 +49,5 @@ spec:
     to:
     - ipBlock:
         # Use "kubectl get endpoints --namespace default kubernetes" to get the IP address of kube-apiserver.
-        cidr: {{.kubeAPIServerIP}}/32
+        # Use a /32 prefix for an IPv4 address and a /128 prefix for an IPv6 address.
+        cidr: {{.kubeAPIServerCIDR}}

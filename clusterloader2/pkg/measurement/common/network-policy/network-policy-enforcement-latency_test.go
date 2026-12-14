@@ -101,3 +101,32 @@ func TestGetAPIServerCIDRs(t *testing.T) {
 		})
 	}
 }
+
+func TestGetAPIServerPorts(t *testing.T) {
+	testCases := []struct {
+		name   string
+		slices []discoveryv1.EndpointSlice
+		want   []int32
+	}{
+		{
+			name:   "no ports",
+			slices: []discoveryv1.EndpointSlice{{AddressType: discoveryv1.AddressTypeIPv4}},
+			want:   []int32{443, 80},
+		},
+		{
+			name: "endpoint ports are added once",
+			slices: []discoveryv1.EndpointSlice{
+				{AddressType: discoveryv1.AddressTypeIPv6, Ports: []discoveryv1.EndpointPort{{Port: ptr.To[int32](6443)}, {Port: ptr.To[int32](443)}}},
+				{AddressType: discoveryv1.AddressTypeIPv6, Ports: []discoveryv1.EndpointPort{{Port: ptr.To[int32](6443)}, {}}},
+			},
+			want: []int32{443, 80, 6443},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := getAPIServerPorts(tc.slices); !slices.Equal(got, tc.want) {
+				t.Errorf("getAPIServerPorts() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

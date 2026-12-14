@@ -391,6 +391,7 @@ func (nps *networkPolicyEnforcementMeasurement) createPolicyAllowAPIServer() err
 		"Namespace":          nps.testClientNamespace,
 		"TestClientLabel":    netPolicyTestClientName,
 		"KubeAPIServerCIDRs": kubeAPIServerCIDRs,
+		"Ports":              getAPIServerPorts(endpointSlices.Items),
 	}
 
 	if err := nps.framework.ApplyTemplatedManifests(manifestsFS, policyEgressApiserverFilePath, templateMap); err != nil {
@@ -600,4 +601,19 @@ func getAPIServerCIDRs(endpointSlices []discoveryv1.EndpointSlice) []string {
 		}
 	}
 	return cidrs
+}
+
+// getAPIServerPorts returns the ports to allow to kube-apiserver: 443 and 80,
+// and the ports of the kube-apiserver endpoints. Network policies match the
+// endpoint port, which can differ from the kubernetes Service port.
+func getAPIServerPorts(endpointSlices []discoveryv1.EndpointSlice) []int32 {
+	ports := []int32{443, 80}
+	for _, slice := range endpointSlices {
+		for _, port := range slice.Ports {
+			if port.Port != nil && !slices.Contains(ports, *port.Port) {
+				ports = append(ports, *port.Port)
+			}
+		}
+	}
+	return ports
 }

@@ -18,5 +18,7 @@ spec:
     - port: 80
       protocol: TCP
     to:
+    {{range .KubeAPIServerCIDRs}}
     - ipBlock:
-        cidr: {{.kubeAPIServerCIDR}}
+        cidr: {{.}}
+    {{end}}

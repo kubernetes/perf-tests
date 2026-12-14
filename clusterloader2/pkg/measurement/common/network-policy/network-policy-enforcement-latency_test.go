@@ -16,7 +16,13 @@ limitations under the License.
 
 package networkpolicy
 
-import "testing"
+import (
+	"slices"
+	"testing"
+
+	discoveryv1 "k8s.io/api/discovery/v1"
+	"k8s.io/utils/ptr"
+)
 
 func TestGetBaseCIDR(t *testing.T) {
 	testCases := []struct {
@@ -34,5 +40,64 @@ func TestGetBaseCIDR(t *testing.T) {
 		if got := getBaseCIDR(tc.octet, tc.isIPv6); got != tc.want {
 			t.Errorf("getBaseCIDR(%d, %t) = %q, want %q", tc.octet, tc.isIPv6, got, tc.want)
 		}
+	}
+}
+
+func TestGetAPIServerCIDRs(t *testing.T) {
+	testCases := []struct {
+		name   string
+		slices []discoveryv1.EndpointSlice
+		want   []string
+	}{
+		{
+			name: "ipv4",
+			slices: []discoveryv1.EndpointSlice{{
+				AddressType: discoveryv1.AddressTypeIPv4,
+				Endpoints: []discoveryv1.Endpoint{
+					{Addresses: []string{"10.0.0.1"}},
+					{Addresses: []string{"10.0.0.2"}, Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(true)}},
+				},
+			}},
+			want: []string{"10.0.0.1/32", "10.0.0.2/32"},
+		},
+		{
+			name: "ipv6 in multiple slices",
+			slices: []discoveryv1.EndpointSlice{
+				{AddressType: discoveryv1.AddressTypeIPv6, Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"2001:db8::1"}}}},
+				{AddressType: discoveryv1.AddressTypeIPv6, Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"2001:db8::2"}}}},
+			},
+			want: []string{"2001:db8::1/128", "2001:db8::2/128"},
+		},
+		{
+			name: "duplicate address is added once",
+			slices: []discoveryv1.EndpointSlice{
+				{AddressType: discoveryv1.AddressTypeIPv4, Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.1"}}}},
+				{AddressType: discoveryv1.AddressTypeIPv4, Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.1"}}}},
+			},
+			want: []string{"10.0.0.1/32"},
+		},
+		{
+			name: "not ready endpoint is skipped",
+			slices: []discoveryv1.EndpointSlice{{
+				AddressType: discoveryv1.AddressTypeIPv4,
+				Endpoints: []discoveryv1.Endpoint{
+					{Addresses: []string{"10.0.0.1"}, Conditions: discoveryv1.EndpointConditions{Ready: ptr.To(false)}},
+					{Addresses: []string{"10.0.0.2"}},
+				},
+			}},
+			want: []string{"10.0.0.2/32"},
+		},
+		{
+			name:   "no endpoints",
+			slices: []discoveryv1.EndpointSlice{{AddressType: discoveryv1.AddressTypeIPv4}},
+			want:   nil,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := getAPIServerCIDRs(tc.slices); !slices.Equal(got, tc.want) {
+				t.Errorf("getAPIServerCIDRs() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

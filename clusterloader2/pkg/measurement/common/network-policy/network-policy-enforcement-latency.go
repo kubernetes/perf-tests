@@ -21,12 +21,14 @@ import (
 	"embed"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
@@ -369,28 +371,26 @@ func (nps *networkPolicyEnforcementMeasurement) createPolicyAllowAPIServer() err
 		return nil
 	}
 
-	// Get kube-apiserver IP address to allow connections to it from the test
+	// Get kube-apiserver IP addresses to allow connections to it from the test
 	// client pods. It's needed since network policies are denying connections
 	// with all endpoints that are not in the specified Labels / CIDR range.
-	endpoints, err := nps.k8sClient.CoreV1().Endpoints(corev1.NamespaceDefault).Get(context.TODO(), "kubernetes", metav1.GetOptions{})
+	endpointSlices, err := nps.k8sClient.DiscoveryV1().EndpointSlices(corev1.NamespaceDefault).List(context.TODO(), metav1.ListOptions{
+		LabelSelector: discoveryv1.LabelServiceName + "=kubernetes",
+	})
 	if err != nil {
-		return fmt.Errorf("failed to get kube-apiserver Endpoints object: %v", err)
+		return fmt.Errorf("failed to list kube-apiserver EndpointSlices: %v", err)
 	}
 
-	if len(endpoints.Subsets) == 0 || len(endpoints.Subsets[0].Addresses) == 0 {
-		return fmt.Errorf("kube-apiserver Endpoints object does not have an IP address")
+	kubeAPIServerCIDRs := getAPIServerCIDRs(endpointSlices.Items)
+	if len(kubeAPIServerCIDRs) == 0 {
+		return fmt.Errorf("kube-apiserver EndpointSlices do not have a ready IP address")
 	}
 
-	kubeAPIServerIP := endpoints.Subsets[0].Addresses[0].IP
-	kubeAPIServerCIDR := kubeAPIServerIP + "/32"
-	if netutils.IsIPv6String(kubeAPIServerIP) {
-		kubeAPIServerCIDR = kubeAPIServerIP + "/128"
-	}
 	templateMap := map[string]interface{}{
-		"Name":              policyName,
-		"Namespace":         nps.testClientNamespace,
-		"TestClientLabel":   netPolicyTestClientName,
-		"kubeAPIServerCIDR": kubeAPIServerCIDR,
+		"Name":               policyName,
+		"Namespace":          nps.testClientNamespace,
+		"TestClientLabel":    netPolicyTestClientName,
+		"KubeAPIServerCIDRs": kubeAPIServerCIDRs,
 	}
 
 	if err := nps.framework.ApplyTemplatedManifests(manifestsFS, policyEgressApiserverFilePath, templateMap); err != nil {
@@ -576,4 +576,28 @@ func getBaseCIDR(octet int, isIPv6 bool) string {
 		return netip.MustParsePrefix(fmt.Sprintf("fd00:10:0:%x::/64", octet)).String()
 	}
 	return fmt.Sprintf("10.0.%d.0/24", octet)
+}
+
+// getAPIServerCIDRs returns a single-address CIDR for every ready
+// kube-apiserver endpoint address. A client can reach any of them through the
+// kubernetes Service.
+func getAPIServerCIDRs(endpointSlices []discoveryv1.EndpointSlice) []string {
+	var cidrs []string
+	for _, slice := range endpointSlices {
+		for _, endpoint := range slice.Endpoints {
+			if endpoint.Conditions.Ready != nil && !*endpoint.Conditions.Ready {
+				continue
+			}
+			for _, ip := range endpoint.Addresses {
+				cidr := ip + "/32"
+				if netutils.IsIPv6String(ip) {
+					cidr = ip + "/128"
+				}
+				if !slices.Contains(cidrs, cidr) {
+					cidrs = append(cidrs, cidr)
+				}
+			}
+		}
+	}
+	return cidrs
 }

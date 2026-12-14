@@ -151,11 +151,11 @@ Replace the `{{.kubeAPIServerCIDR}}` field in `permissions.yaml` file with the
 endpoint's IP address and a `/32` prefix for IPv4 or a `/128` prefix for IPv6.
 
 ```
-kubectl get endpoints --namespace default kubernetes
+kubectl get endpointslices --namespace default -l kubernetes.io/service-name=kubernetes
 
 Example output:
-NAME         ENDPOINTS       AGE
-kubernetes   10.26.0.2:443   1d
+NAME         ADDRESSTYPE   PORTS   ENDPOINTS   AGE
+kubernetes   IPv4          443     10.26.0.2   1d
 ```
 
 ### Pod creation reachability latency

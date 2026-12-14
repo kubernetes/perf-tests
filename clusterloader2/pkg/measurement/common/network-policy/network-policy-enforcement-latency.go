@@ -53,6 +53,7 @@ Target pods are all pods that have the specified label:
 The test is set up by this measurement, by creating the required resources,
 including the network policy enforcement latency test client pods that are
 measuring the latencies and generating metrics for them.
+On a dual-stack cluster, only the primary IP family of the cluster is tested.
 https://github.com/kubernetes/perf-tests/tree/master/network/tools/network-policy-enforcement-latency
 */
 

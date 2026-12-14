@@ -12,6 +12,10 @@ enforcement latency for podand policy creation. They run a test based on the
 specified configuration, produce metrics, and then goes into an idle
 state. A test client pod has to be recreated to rerun the test.
 
+The test clients connect to the primary IP address of the target pods
+(`status.podIP`). On a dual-stack cluster, only the primary IP family of the
+cluster is tested.
+
 ### Pod creation reachability latency
 
 A test client pod should be running before deploying target pods.

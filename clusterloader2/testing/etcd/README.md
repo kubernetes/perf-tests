@@ -36,6 +36,59 @@ Run again with a fresh etcd cluster and a separate report directory:
 make test STORAGE_CLASS=standard REPORT_DIR=./report/run-2
 ```
 
+## Compare etcd 3.5 and 3.6
+
+From `clusterloader2/testing/etcd`, run `make cluster` if you need a Kind cluster.
+Run `make load-image` once to load the benchmark client.
+Use the same workload configuration for both image tags.
+To repeat the 4,000 writes/s workload, export these settings before both runs.
+
+```sh
+export CL2_ETCD_WRITER_REPLICAS=40 CL2_ETCD_INIT_QPS=0
+```
+
+```sh
+CL2_ETCD_VERSION=v3.5.37 make test STORAGE_CLASS=standard REPORT_DIR=./report/etcd-v3.5.37
+CL2_ETCD_VERSION=v3.6.18 make test STORAGE_CLASS=standard REPORT_DIR=./report/etcd-v3.6.18
+```
+
+For a repeat, use a new subdirectory such as `REPORT_DIR=./report/etcd-v3.5.37/run-2`.
+
+## Compare upstream main and local changes
+
+Build an image from the root of the etcd checkout that contains your changes.
+Run the build on the host that runs Kind.
+The build includes uncommitted changes.
+
+```sh
+tag=bench-local
+GOOS=linux make build
+docker build -t "registry.k8s.io/etcd:$tag" -f - ./bin <<'EOF'
+FROM registry.k8s.io/etcd:3.7.2-0
+COPY etcd etcdctl etcdutl /usr/local/bin/
+EOF
+kind load docker-image "registry.k8s.io/etcd:$tag"
+```
+
+The release image supplies the filesystem. The image runs the binaries from your checkout.
+
+To build upstream `main`, create a separate checkout from the root of your etcd repository.
+
+```sh
+git fetch https://github.com/etcd-io/etcd.git main
+main_dir=$(mktemp -d)
+git worktree add --detach "$main_dir" FETCH_HEAD
+cd "$main_dir"
+```
+
+Repeat the image build in that checkout with `tag=bench-main`.
+From `clusterloader2/testing/etcd`, compare the images with the same workload configuration.
+
+```sh
+CL2_ETCD_VERSION=bench-main make test STORAGE_CLASS=standard REPORT_DIR=./report/etcd-main
+CL2_ETCD_VERSION=bench-local make test STORAGE_CLASS=standard REPORT_DIR=./report/etcd-local
+```
+
 ## Change the workload
 
 The defaults in [config.yaml](config.yaml) use one etcd member, 150,000 keys, and ten writers at 100 QPS each.

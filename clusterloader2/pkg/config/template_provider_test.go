@@ -19,6 +19,7 @@ package config
 import (
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -274,4 +275,279 @@ metadata:
 			t.Errorf("expected test-app-svc (Service), got %s (%s)", objs[1].GetName(), objs[1].GetKind())
 		}
 	})
+}
+
+func TestRawToObjectsGVKValidation(t *testing.T) {
+	const parameterizationHint = "apiVersion and kind must not be parameterized"
+
+	validCases := []struct {
+		name      string
+		path      string
+		content   string
+		wantCount int
+	}{
+		{
+			name: "core group v1",
+			path: "pod.yaml",
+			content: `
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-1
+`,
+			wantCount: 1,
+		},
+		{
+			name: "named group and version",
+			path: "deployment.yaml",
+			content: `
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dep-1
+`,
+			wantCount: 1,
+		},
+		{
+			name: "custom resource group and version",
+			path: "workload.yaml",
+			content: `
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: Workload
+metadata:
+  name: wl-1
+`,
+			wantCount: 1,
+		},
+		{
+			name: "multi-document valid templates",
+			path: "multi.yaml",
+			content: `
+apiVersion: v1
+kind: Service
+metadata:
+  name: svc-1
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sts-1
+`,
+			wantCount: 2,
+		},
+		{
+			name: "parameterized non-GVK fields and conditional wrapper",
+			path: "parameterized-fields.yaml",
+			content: `
+{{$Replicas := DefaultParam .Replicas 1}}
+{{if eq (Mod .Index 10) 0}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{.Name}}
+  labels:
+    group: {{.Group}}
+spec:
+  replicas: {{$Replicas}}
+{{end}}
+`,
+			wantCount: 1,
+		},
+	}
+
+	for _, tt := range validCases {
+		t.Run("valid/"+tt.name, func(t *testing.T) {
+			fsys := fstest.MapFS{
+				tt.path: &fstest.MapFile{Data: []byte(tt.content)},
+			}
+			tp := NewTemplateProvider(fsys)
+			objs, err := tp.RawToObjects(tt.path)
+			if err != nil {
+				t.Fatalf("RawToObjects(%q) unexpected error: %v", tt.path, err)
+			}
+			if len(objs) != tt.wantCount {
+				t.Fatalf("RawToObjects(%q) returned %d objects, want %d", tt.path, len(objs), tt.wantCount)
+			}
+		})
+	}
+
+	t.Run("empty file preserves ErrorEmptyFile", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"empty.yaml": &fstest.MapFile{Data: []byte("   \n\t\n")},
+		}
+		tp := NewTemplateProvider(fsys)
+		_, err := tp.RawToObjects("empty.yaml")
+		if err != ErrorEmptyFile {
+			t.Fatalf("RawToObjects(empty.yaml) error = %v, want ErrorEmptyFile", err)
+		}
+	})
+
+	invalidCases := []struct {
+		name           string
+		path           string
+		content        string
+		wantSubstrings []string
+	}{
+		{
+			name: "parameterized apiVersion",
+			path: "param-apiversion.yaml",
+			content: `
+apiVersion: {{$ApiVersion}}
+kind: Pod
+metadata:
+  name: pod-1
+`,
+			wantSubstrings: []string{"param-apiversion.yaml", `apiVersion=""`, `kind="Pod"`, parameterizationHint},
+		},
+		{
+			name: "parameterized version segment (trailing slash)",
+			path: "trailing-slash.yaml",
+			content: `
+apiVersion: kueue.x-k8s.io/{{$Version}}
+kind: Workload
+metadata:
+  name: wl-1
+`,
+			wantSubstrings: []string{"trailing-slash.yaml", `apiVersion="kueue.x-k8s.io/"`, `kind="Workload"`, parameterizationHint},
+		},
+		{
+			name: "parameterized group segment (leading slash)",
+			path: "leading-slash.yaml",
+			content: `
+apiVersion: {{$Group}}/v1
+kind: Workload
+metadata:
+  name: wl-1
+`,
+			wantSubstrings: []string{"leading-slash.yaml", `apiVersion="/v1"`, `kind="Workload"`, parameterizationHint},
+		},
+		{
+			name: "extra slash in apiVersion",
+			path: "extra-slash.yaml",
+			content: `
+apiVersion: a/b/c
+kind: Workload
+metadata:
+  name: wl-1
+`,
+			wantSubstrings: []string{"extra-slash.yaml", `apiVersion="a/b/c"`, `kind="Workload"`, parameterizationHint},
+		},
+		{
+			name: "bare slash apiVersion",
+			path: "bare-slash.yaml",
+			content: `
+apiVersion: "/"
+kind: Workload
+metadata:
+  name: wl-1
+`,
+			wantSubstrings: []string{"bare-slash.yaml", `apiVersion="/"`, `kind="Workload"`, parameterizationHint},
+		},
+		{
+			name: "whitespace-only apiVersion",
+			path: "whitespace-apiversion.yaml",
+			content: `
+apiVersion: "   "
+kind: Pod
+metadata:
+  name: pod-1
+`,
+			wantSubstrings: []string{"whitespace-apiversion.yaml", `apiVersion="   "`, `kind="Pod"`, parameterizationHint},
+		},
+		{
+			name: "missing apiVersion",
+			path: "missing-apiversion.yaml",
+			content: `
+kind: Pod
+metadata:
+  name: pod-1
+`,
+			wantSubstrings: []string{"missing-apiversion.yaml", `apiVersion=""`, `kind="Pod"`, parameterizationHint},
+		},
+		{
+			name: "parameterized kind",
+			path: "param-kind.yaml",
+			content: `
+apiVersion: v1
+kind: {{$Kind}}
+metadata:
+  name: pod-1
+`,
+			wantSubstrings: []string{"param-kind.yaml", `apiVersion="v1"`, `kind=""`, parameterizationHint},
+		},
+		{
+			name: "whitespace-only kind",
+			path: "whitespace-kind.yaml",
+			content: `
+apiVersion: v1
+kind: "   "
+metadata:
+  name: pod-1
+`,
+			wantSubstrings: []string{"whitespace-kind.yaml", `apiVersion="v1"`, `kind="   "`, parameterizationHint},
+		},
+		{
+			name: "missing kind",
+			path: "missing-kind.yaml",
+			content: `
+apiVersion: v1
+metadata:
+  name: pod-1
+`,
+			wantSubstrings: []string{"missing-kind.yaml", `apiVersion="v1"`, `kind=""`, parameterizationHint},
+		},
+		{
+			name: "multi-document with invalid second document apiVersion",
+			path: "multi-bad-apiversion.yaml",
+			content: `
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-1
+---
+apiVersion: group/{{$Version}}
+kind: Service
+metadata:
+  name: svc-1
+`,
+			wantSubstrings: []string{"multi-bad-apiversion.yaml", "(document 2)", `apiVersion="group/"`, `kind="Service"`, parameterizationHint},
+		},
+		{
+			name: "multi-document with invalid second document kind",
+			path: "multi-bad-kind.yaml",
+			content: `
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-1
+---
+apiVersion: v1
+kind: {{$Kind}}
+metadata:
+  name: svc-1
+`,
+			wantSubstrings: []string{"multi-bad-kind.yaml", "(document 2)", `apiVersion="v1"`, `kind=""`, parameterizationHint},
+		},
+	}
+
+	for _, tt := range invalidCases {
+		t.Run("invalid/"+tt.name, func(t *testing.T) {
+			fsys := fstest.MapFS{
+				tt.path: &fstest.MapFile{Data: []byte(tt.content)},
+			}
+			tp := NewTemplateProvider(fsys)
+			objs, err := tp.RawToObjects(tt.path)
+			if err == nil {
+				t.Fatalf("RawToObjects(%q) succeeded with %d objects, want error", tt.path, len(objs))
+			}
+			if err == ErrorEmptyFile {
+				t.Fatalf("RawToObjects(%q) returned ErrorEmptyFile, want GVK validation error", tt.path)
+			}
+			for _, sub := range tt.wantSubstrings {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("RawToObjects(%q) error = %q, want substring %q", tt.path, err.Error(), sub)
+				}
+			}
+		})
+	}
 }

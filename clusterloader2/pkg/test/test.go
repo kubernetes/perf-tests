@@ -106,7 +106,41 @@ func CompileTestConfig(ctx Context) (*api.Config, *errors.ErrorList) {
 		return testConfig, err
 	}
 
+	if errList := validateObjectTemplates(ctx, testConfig); !errList.IsEmpty() {
+		// Returning test config which failed validation for debugging.
+		return testConfig, errList
+	}
+
 	return testConfig, errors.NewErrorList()
+}
+
+func validateObjectTemplates(ctx Context, testConfig *api.Config) *errors.ErrorList {
+	errList := errors.NewErrorList()
+	validated := make(map[string]struct{})
+	for _, step := range testConfig.Steps {
+		for _, phase := range step.Phases {
+			for _, object := range phase.ObjectBundle {
+				path := object.ObjectTemplatePath
+				if _, ok := validated[path]; ok {
+					continue
+				}
+				validated[path] = struct{}{}
+				objs, err := ctx.GetTemplateProvider().RawToObjects(path)
+				if err != nil {
+					if err == config.ErrorEmptyFile {
+						errList.Append(fmt.Errorf("invalid object template %q: file is empty (%w)", path, err))
+					} else {
+						errList.Append(err)
+					}
+					continue
+				}
+				if len(objs) == 0 {
+					errList.Append(fmt.Errorf("invalid object template %q: contains no objects", path))
+				}
+			}
+		}
+	}
+	return errList
 }
 
 // RunTest runs test based on provided test configuration.

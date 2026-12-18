@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"reflect"
@@ -27,11 +28,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	template "github.com/google/safetext/yamltemplate"
 
 	goerrors "github.com/go-errors/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/perf-tests/clusterloader2/api"
 	"k8s.io/perf-tests/clusterloader2/pkg/errors"
 )
@@ -92,7 +96,81 @@ func (tp *TemplateProvider) RawToObjects(path string) ([]*unstructured.Unstructu
 		return nil, fmt.Errorf("regexp creation error: %v", err)
 	}
 	bin = r.ReplaceAll(bin, []byte{})
-	return convertToObjects(bin)
+	objs, err := convertToObjects(bin)
+	if err != nil {
+		if err == ErrorEmptyFile {
+			return nil, err
+		}
+		// UnstructuredJSONScheme.Decode rejects missing Kind or unparseable apiVersion
+		// (e.g. "a/b/c") as "Object 'Kind' is missing". Re-decode into raw maps on this
+		// error path so we can report the exact decoded apiVersion/kind and document index.
+		if strings.Contains(err.Error(), "Object 'Kind' is missing") {
+			if gvkErr := validateRawGVKFromBytes(path, bin); gvkErr != nil {
+				return nil, gvkErr
+			}
+			return nil, fmt.Errorf(
+				"invalid object template %q: missing or malformed apiVersion/kind after stripping template placeholders (%w); "+
+					"apiVersion and kind must not be parameterized in object templates because ClusterLoader2 parses raw templates without rendering for state tracking and deletion",
+				path, err,
+			)
+		}
+		return nil, fmt.Errorf("invalid object template %q: %w", path, err)
+	}
+	for i, obj := range objs {
+		if err := validateRawObjectGVK(path, i, len(objs), obj); err != nil {
+			return nil, err
+		}
+	}
+	return objs, nil
+}
+
+func validateRawGVKFromBytes(path string, raw []byte) error {
+	var objs []*unstructured.Unstructured
+	reader := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+	for {
+		var m map[string]interface{}
+		err := reader.Decode(&m)
+		if err == io.EOF || err != nil {
+			break
+		}
+		if len(m) == 0 {
+			continue
+		}
+		objs = append(objs, &unstructured.Unstructured{Object: m})
+	}
+	for i, obj := range objs {
+		if err := validateRawObjectGVK(path, i, len(objs), obj); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateRawObjectGVK(path string, docIdx, docCount int, obj *unstructured.Unstructured) error {
+	apiVersion := obj.GetAPIVersion()
+	kind := obj.GetKind()
+
+	invalidAPIVersion := strings.TrimSpace(apiVersion) == "" || strings.ContainsFunc(apiVersion, unicode.IsSpace)
+	if !invalidAPIVersion {
+		gv, err := schema.ParseGroupVersion(apiVersion)
+		if err != nil || gv.Version == "" || (strings.Contains(apiVersion, "/") && gv.Group == "") {
+			invalidAPIVersion = true
+		}
+	}
+	invalidKind := strings.TrimSpace(kind) == "" || strings.ContainsFunc(kind, unicode.IsSpace)
+
+	if invalidAPIVersion || invalidKind {
+		docSuffix := ""
+		if docCount > 1 {
+			docSuffix = fmt.Sprintf(" (document %d)", docIdx+1)
+		}
+		return fmt.Errorf(
+			"invalid object template %q%s: decoded apiVersion=%q kind=%q after stripping template placeholders; "+
+				"apiVersion and kind must not be parameterized in object templates because ClusterLoader2 parses raw templates without rendering for state tracking and deletion",
+			path, docSuffix, apiVersion, kind,
+		)
+	}
+	return nil
 }
 
 // RawToObject creates object from file specified by the given path

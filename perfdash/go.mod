@@ -18,7 +18,7 @@ require (
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	cloud.google.com/go/iam v1.15.1 // indirect
-	github.com/aws/aws-sdk-go-v2 v1.49.1
+	github.com/aws/aws-sdk-go-v2 v1.51.1
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.30 // indirect
 	github.com/aws/aws-sdk-go-v2/config v1.33.30
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.11
@@ -34,7 +34,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sso v1.40.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.45.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sts v1.56.1 // indirect
-	github.com/aws/smithy-go v1.29.0 // indirect
+	github.com/aws/smithy-go v1.31.2 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect

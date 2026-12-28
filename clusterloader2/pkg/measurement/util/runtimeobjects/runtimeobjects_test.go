@@ -17,9 +17,9 @@ limitations under the License.
 package runtimeobjects_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
-	"strings"
 	"testing"
 
 	apps "k8s.io/api/apps/v1"
@@ -30,6 +30,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
 	measurementutil "k8s.io/perf-tests/clusterloader2/pkg/measurement/util"
@@ -294,26 +296,6 @@ var job = &batch.Job{
 	},
 }
 
-// pod is a sample pod that can be created for replicationcontroller,
-// replicaset, deployment, job (NOT daemonset).
-var pod = &corev1.Pod{
-	ObjectMeta: metav1.ObjectMeta{
-		Name:            controllerName + "-abcd",
-		Namespace:       testNamespace,
-		ResourceVersion: defaultResourceVersion,
-	},
-	Spec: alterPodSpec(resourcePodSpec("", "50M", "0.5", nil, nil)),
-}
-
-var daemonsetPod = &corev1.Pod{
-	ObjectMeta: metav1.ObjectMeta{
-		Name:            controllerName + "-abcd",
-		Namespace:       testNamespace,
-		ResourceVersion: defaultResourceVersion,
-	},
-	Spec: alterPodSpec(resourcePodSpec("", "50M", "0.5", simpleLabel, affinity)),
-}
-
 func resourcePodSpec(nodeName, memory, cpu string, nodeSelector map[string]string, affinity *v1.Affinity) v1.PodSpec {
 	return v1.PodSpec{
 		NodeName: nodeName,
@@ -339,35 +321,6 @@ func resourcePodSpec(nodeName, memory, cpu string, nodeSelector map[string]strin
 			},
 		},
 	}
-}
-
-// alterPodSpec changees podSpec to simulate possible differences between template and final pod.
-func alterPodSpec(in v1.PodSpec) v1.PodSpec {
-	out := in.DeepCopy()
-	// append some tolerations
-	out.Tolerations = append(out.Tolerations, v1.Toleration{
-		Key:    "test",
-		Value:  "value",
-		Effect: v1.TaintEffectNoExecute,
-	})
-	// set some defaults
-	i := int64(30)
-	out.TerminationGracePeriodSeconds = &i
-	out.ActiveDeadlineSeconds = &i
-
-	// Simulate schedule
-	if out.NodeName == "" {
-		out.NodeName = node1.Name
-	}
-
-	// Copy resources
-	for i := range out.Containers {
-		c := &out.Containers[i]
-		if c.Resources.Requests == nil {
-			c.Resources.Requests = c.Resources.Limits.DeepCopy()
-		}
-	}
-	return *out
 }
 
 func allocatableResources(memory, cpu string) v1.ResourceList {
@@ -437,203 +390,384 @@ func TestGetSpecFromRuntimeObject(t *testing.T) {
 	}
 }
 
-func changeImage(in *v1.Pod) *v1.Pod {
-	out := in.DeepCopy()
+type fakeControllerHistory struct {
+	replicaSets map[types.UID]*apps.ReplicaSet
+	revisions   map[types.UID][]*apps.ControllerRevision
+}
 
-	for i := range out.Spec.Containers {
-		c := &out.Spec.Containers[i]
-		c.Image = c.Image + "-diff"
+func (f *fakeControllerHistory) ReplicaSetByUID(uid types.UID) (*apps.ReplicaSet, bool, error) {
+	rs, ok := f.replicaSets[uid]
+	return rs, ok, nil
+}
+
+func (f *fakeControllerHistory) ControllerRevisionsControlledBy(uid types.UID) ([]*apps.ControllerRevision, error) {
+	return f.revisions[uid], nil
+}
+
+func toUnstructuredViaJSON(t *testing.T, obj runtime.Object) *unstructured.Unstructured {
+	t.Helper()
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatalf("json.Marshal(%T) error: %v", obj, err)
 	}
-
-	return out
-}
-
-func changeEnv(in *v1.Pod) *v1.Pod {
-	out := in.DeepCopy()
-
-	for i := range out.Spec.Containers {
-		c := &out.Spec.Containers[i]
-		for j := range c.Env {
-			e := &c.Env[j]
-			e.Value = e.Value + "-diff"
-		}
+	u := &unstructured.Unstructured{}
+	if err := u.UnmarshalJSON(raw); err != nil {
+		t.Fatalf("UnmarshalJSON(%T) error: %v", obj, err)
 	}
-
-	return out
+	return u
 }
 
-func noWhitespace(s string) string {
-	s = strings.ReplaceAll(s, " ", "")
-	s = strings.ReplaceAll(s, "\n", "")
-	s = strings.ReplaceAll(s, "\r", "")
-	s = strings.ReplaceAll(s, " ", "") //non-breaking space
-	return strings.ReplaceAll(s, "\t", "")
+func controllerRevisionPatch(t *testing.T, template v1.PodTemplateSpec) []byte {
+	t.Helper()
+	rawTemplate, err := json.Marshal(template)
+	if err != nil {
+		t.Fatalf("json.Marshal(template) error: %v", err)
+	}
+	var tmplMap map[string]any
+	if err := json.Unmarshal(rawTemplate, &tmplMap); err != nil {
+		t.Fatalf("json.Unmarshal(template) error: %v", err)
+	}
+	tmplMap["$patch"] = "replace"
+	patch, err := json.Marshal(map[string]any{
+		"spec": map[string]any{"template": tmplMap},
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(patch) error: %v", err)
+	}
+	return patch
 }
-
-const fullCompareErrorDifferentEnv = `Not matching templates, diff:   v1.PodSpec{
-    Volumes:        nil,
-    InitContainers: nil,
-    Containers: []v1.Container{
-            {
-                    ... // 5 identical fields
-                    Ports:   nil,
-                    EnvFrom: nil,
-                    Env: []v1.EnvVar{
-                            {
-                                    Name:      "env1",
--                                   Value:     "val1",
-+                                   Value:     "val1-diff",
-                                    ValueFrom: nil,
-                            },
-                    },
-                    Resources:    {Requests: {s"cpu": {i: {...}, Format: "DecimalSI"}, s"memory": {i: {...}, s: "50M", Format: "DecimalSI"}, s"pods": {i: {...}, s: "100", Format: "DecimalSI"}}},
-                    ResizePolicy: nil,
-                    ... // 15 identical fields
-            },
-    },
-    EphemeralContainers:           nil,
-    RestartPolicy:                 "",
--   TerminationGracePeriodSeconds: nil,
-+   TerminationGracePeriodSeconds: &30,
--   ActiveDeadlineSeconds:         nil,
-+   ActiveDeadlineSeconds:         &30,
-    DNSPolicy:                     "",
-    NodeSelector:                  nil,
-    ServiceAccountName:            "",
-    DeprecatedServiceAccount:      "",
-    AutomountServiceAccountToken:  nil,
--   NodeName:                      "",
-+   NodeName:                      "node1",
-    HostNetwork:                   false,
-    HostPID:                       false,
-    ... // 6 identical fields
-    Affinity:      nil,
-    SchedulerName: "",
-    Tolerations: []v1.Toleration{
-            {Key: "default-toleration", Value: "default-value", Effect: "NoSchedule"},
-+           {Key: "test", Value: "value", Effect: "NoExecute"},
-    },
-    HostAliases:       nil,
-    PriorityClassName: "",
-    ... // 17 identical fields
-  }
-`
-
-const fullCompareErrorDifferentImage = `Not matching templates, diff:   v1.PodSpec{
-    Volumes:        nil,
-    InitContainers: nil,
-    Containers: []v1.Container{
-            {
-                    Name:    "",
--                   Image:   "gcr.io/some-project/some-image",
-+                   Image:   "gcr.io/some-project/some-image-diff",
-                    Command: nil,
-                    Args:    nil,
-                    ... // 21 identical fields
-            },
-    },
-    EphemeralContainers:           nil,
-    RestartPolicy:                 "",
--   TerminationGracePeriodSeconds: nil,
-+   TerminationGracePeriodSeconds: &30,
--   ActiveDeadlineSeconds:         nil,
-+   ActiveDeadlineSeconds:         &30,
-    DNSPolicy:                     "",
-    NodeSelector:                  nil,
-    ServiceAccountName:            "",
-    DeprecatedServiceAccount:      "",
-    AutomountServiceAccountToken:  nil,
--   NodeName:                      "",
-+   NodeName:                      "node1",
-    HostNetwork:                   false,
-    HostPID:                       false,
-    ... // 6 identical fields
-    Affinity:      nil,
-    SchedulerName: "",
-    Tolerations: []v1.Toleration{
-            {Key: "default-toleration", Value: "default-value", Effect: "NoSchedule"},
-+           {Key: "test", Value: "value", Effect: "NoExecute"},
-    },
-    HostAliases:       nil,
-    PriorityClassName: "",
-    ... // 17 identical fields
-  }`
 
 func TestGetIsPodUpdatedPredicateFromRuntimeObject(t *testing.T) {
-	testCases := []struct {
-		name                 string
-		obj                  runtime.Object
-		pod                  *corev1.Pod
-		wantErr              bool
-		wantfullCompareError string
-	}{
-		{
-			name: "deployment, positive",
-			obj:  deployment,
-			pod:  pod,
-		},
-		{
-			name:                 "deployment, different env",
-			obj:                  deployment,
-			pod:                  changeEnv(pod),
-			wantfullCompareError: fullCompareErrorDifferentEnv,
-		},
-		{
-			name:                 "deployment, different image",
-			obj:                  deployment,
-			pod:                  changeImage(pod),
-			wantfullCompareError: fullCompareErrorDifferentImage,
-		},
-		{
-			name: "replicaset, positive",
-			obj:  replicaset,
-			pod:  pod,
-		},
-		{
-			name: "replicationcontroller, positive",
-			obj:  replicationcontroller,
-			pod:  pod,
-		},
-		{
-			name: "daemonset, positive",
-			obj:  daemonset,
-			pod:  daemonsetPod,
-		},
-		{
-			name: "job, positive",
-			obj:  job,
-			pod:  pod,
-		},
-		{
-			name:    "no spec.template",
-			obj:     pod, // pod has no spec.template field.
-			pod:     pod,
-			wantErr: true,
+	templateWithProbe := v1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{Labels: simpleLabel},
+		Spec:       resourcePodSpec("", "50M", "0.5", nil, nil),
+	}
+	templateWithProbe.Spec.Containers[0].ReadinessProbe = &v1.Probe{
+		ProbeHandler: v1.ProbeHandler{
+			HTTPGet: &v1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)},
 		},
 	}
+	oldTemplate := *templateWithProbe.DeepCopy()
+	oldTemplate.Spec.Containers[0].Image = image + "-old"
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			unstructured := &unstructured.Unstructured{}
-			if err := scheme.Scheme.Convert(tc.obj, unstructured, nil); err != nil {
-				t.Fatalf("error converting controller to unstructured: %v", err)
-			}
-			pred, err := runtimeobjects.GetIsPodUpdatedPredicateFromRuntimeObject(unstructured)
-			if (err != nil) != tc.wantErr {
-				t.Errorf("unexpected error; want: %v; got %v", tc.wantErr, err)
-			}
-			if err != nil {
-				return
-			}
-			gotErr := pred(tc.pod)
-			var gotErrString string
-			if gotErr != nil {
-				gotErrString = gotErr.Error()
-			}
-			if noWhitespace(gotErrString) != noWhitespace(tc.wantfullCompareError) {
-				t.Errorf("pred(tc.pod) = %v; want %v", noWhitespace(gotErrString), noWhitespace(tc.wantfullCompareError))
-			}
-		})
+	// Admission-mutated pod with extra tolerations, volumes, and sidecar container.
+	admittedPodSpec := *templateWithProbe.Spec.DeepCopy()
+	admittedPodSpec.Tolerations = append(admittedPodSpec.Tolerations, v1.Toleration{
+		Key:    corev1.TaintNodeNotReady,
+		Effect: corev1.TaintEffectNoExecute,
+	})
+	admittedPodSpec.Volumes = append(admittedPodSpec.Volumes, v1.Volume{Name: "kube-api-access-abc"})
+	admittedPodSpec.Containers = append(admittedPodSpec.Containers, v1.Container{Name: "sidecar", Image: "sidecar:latest"})
+
+	t.Run("deployment", func(t *testing.T) {
+		deploy := deployment.DeepCopy()
+		deploy.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}
+		deploy.UID = "deploy-uid-1"
+		deploy.Spec.Template = templateWithProbe
+
+		newTemplateWithHash := *templateWithProbe.DeepCopy()
+		newTemplateWithHash.Labels = map[string]string{"foo": "bar", apps.DefaultDeploymentUniqueLabelKey: "newhash"}
+		newRS := &apps.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "deploy-newhash",
+				Namespace:       testNamespace,
+				UID:             "rs-new-uid",
+				ResourceVersion: "1",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(deploy, apps.SchemeGroupVersion.WithKind("Deployment"))},
+			},
+			Spec: apps.ReplicaSetSpec{Template: newTemplateWithHash},
+		}
+
+		oldTemplateWithHash := *oldTemplate.DeepCopy()
+		oldTemplateWithHash.Labels = map[string]string{"foo": "bar", apps.DefaultDeploymentUniqueLabelKey: "oldhash"}
+		oldRS := &apps.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "deploy-oldhash",
+				Namespace:       testNamespace,
+				UID:             "rs-old-uid",
+				ResourceVersion: "1",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(deploy, apps.SchemeGroupVersion.WithKind("Deployment"))},
+			},
+			Spec: apps.ReplicaSetSpec{Template: oldTemplateWithHash},
+		}
+
+		otherDeploy := deploy.DeepCopy()
+		otherDeploy.UID = "deploy-uid-other"
+		foreignRS := newRS.DeepCopy()
+		foreignRS.UID = "rs-foreign-uid"
+		foreignRS.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(otherDeploy, apps.SchemeGroupVersion.WithKind("Deployment"))}
+
+		history := &fakeControllerHistory{
+			replicaSets: map[types.UID]*apps.ReplicaSet{
+				newRS.UID:     newRS,
+				oldRS.UID:     oldRS,
+				foreignRS.UID: foreignRS,
+			},
+		}
+
+		pred, err := runtimeobjects.GetIsPodUpdatedPredicateFromRuntimeObject(toUnstructuredViaJSON(t, deploy), history)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		newPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "pod-new",
+				Namespace:       testNamespace,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(newRS, apps.SchemeGroupVersion.WithKind("ReplicaSet"))},
+			},
+			Spec: admittedPodSpec,
+		}
+		if err := pred(newPod); err != nil {
+			t.Errorf("expected pod owned by matching ReplicaSet to be updated, got: %v", err)
+		}
+
+		oldPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "pod-old",
+				Namespace:       testNamespace,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(oldRS, apps.SchemeGroupVersion.WithKind("ReplicaSet"))},
+			},
+			Spec: oldTemplate.Spec,
+		}
+		if err := pred(oldPod); err == nil {
+			t.Errorf("expected pod owned by old ReplicaSet to fail update check")
+		}
+
+		foreignPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "pod-foreign",
+				Namespace:       testNamespace,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(foreignRS, apps.SchemeGroupVersion.WithKind("ReplicaSet"))},
+			},
+			Spec: admittedPodSpec,
+		}
+		if err := pred(foreignPod); err == nil {
+			t.Errorf("expected pod owned by another Deployment's ReplicaSet to fail update check")
+		}
+
+		missingRSPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod-missing-rs",
+				Namespace: testNamespace,
+				OwnerReferences: []metav1.OwnerReference{{
+					Kind:       "ReplicaSet",
+					Name:       "missing-rs",
+					UID:        "missing-uid",
+					Controller: new(true),
+				}},
+			},
+		}
+		if err := pred(missingRSPod); err == nil {
+			t.Errorf("expected pod whose ReplicaSet is not cached to fail update check")
+		}
+	})
+
+	t.Run("statefulset", func(t *testing.T) {
+		sts := &apps.StatefulSet{
+			TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "StatefulSet"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      controllerName,
+				Namespace: testNamespace,
+				UID:       "sts-uid-1",
+			},
+			Spec: apps.StatefulSetSpec{Template: templateWithProbe},
+		}
+		newRev := &apps.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            controllerName + "-newrev",
+				Namespace:       testNamespace,
+				UID:             "sts-rev-new",
+				ResourceVersion: "1",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, apps.SchemeGroupVersion.WithKind("StatefulSet"))},
+			},
+			Data:     runtime.RawExtension{Raw: controllerRevisionPatch(t, templateWithProbe)},
+			Revision: 2,
+		}
+		oldRev := &apps.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            controllerName + "-oldrev",
+				Namespace:       testNamespace,
+				UID:             "sts-rev-old",
+				ResourceVersion: "1",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, apps.SchemeGroupVersion.WithKind("StatefulSet"))},
+			},
+			Data:     runtime.RawExtension{Raw: controllerRevisionPatch(t, oldTemplate)},
+			Revision: 1,
+		}
+		history := &fakeControllerHistory{
+			revisions: map[types.UID][]*apps.ControllerRevision{sts.UID: {oldRev, newRev}},
+		}
+
+		pred, err := runtimeobjects.GetIsPodUpdatedPredicateFromRuntimeObject(toUnstructuredViaJSON(t, sts), history)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		updatedPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      controllerName + "-0",
+				Namespace: testNamespace,
+				Labels:    map[string]string{apps.StatefulSetRevisionLabel: newRev.Name},
+			},
+			Spec: admittedPodSpec,
+		}
+		if err := pred(updatedPod); err != nil {
+			t.Errorf("expected StatefulSet pod at current revision to be updated, got: %v", err)
+		}
+
+		oldPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      controllerName + "-1",
+				Namespace: testNamespace,
+				Labels:    map[string]string{apps.StatefulSetRevisionLabel: oldRev.Name},
+			},
+		}
+		if err := pred(oldPod); err == nil {
+			t.Errorf("expected StatefulSet pod at old revision to fail update check")
+		}
+
+		unlabeledPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: controllerName + "-2", Namespace: testNamespace}}
+		if err := pred(unlabeledPod); err == nil {
+			t.Errorf("expected StatefulSet pod without revision label to fail update check")
+		}
+	})
+
+	t.Run("daemonset", func(t *testing.T) {
+		ds := daemonset.DeepCopy()
+		ds.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSet"}
+		ds.UID = "ds-uid-1"
+		ds.Spec.Template = templateWithProbe
+
+		newRev := &apps.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            controllerName + "-newhash",
+				Namespace:       testNamespace,
+				UID:             "ds-rev-new",
+				ResourceVersion: "1",
+				Labels:          map[string]string{apps.DefaultDaemonSetUniqueLabelKey: "newhash"},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ds, apps.SchemeGroupVersion.WithKind("DaemonSet"))},
+			},
+			Data:     runtime.RawExtension{Raw: controllerRevisionPatch(t, templateWithProbe)},
+			Revision: 2,
+		}
+		oldRev := &apps.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            controllerName + "-oldhash",
+				Namespace:       testNamespace,
+				UID:             "ds-rev-old",
+				ResourceVersion: "1",
+				Labels:          map[string]string{apps.DefaultDaemonSetUniqueLabelKey: "oldhash"},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ds, apps.SchemeGroupVersion.WithKind("DaemonSet"))},
+			},
+			Data:     runtime.RawExtension{Raw: controllerRevisionPatch(t, oldTemplate)},
+			Revision: 1,
+		}
+		history := &fakeControllerHistory{
+			revisions: map[types.UID][]*apps.ControllerRevision{ds.UID: {oldRev, newRev}},
+		}
+
+		pred, err := runtimeobjects.GetIsPodUpdatedPredicateFromRuntimeObject(toUnstructuredViaJSON(t, ds), history)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		updatedPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ds-pod-new",
+				Namespace: testNamespace,
+				Labels:    map[string]string{apps.DefaultDaemonSetUniqueLabelKey: "newhash"},
+			},
+			Spec: admittedPodSpec,
+		}
+		if err := pred(updatedPod); err != nil {
+			t.Errorf("expected DaemonSet pod at current revision hash to be updated, got: %v", err)
+		}
+
+		oldPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ds-pod-old",
+				Namespace: testNamespace,
+				Labels:    map[string]string{apps.DefaultDaemonSetUniqueLabelKey: "oldhash"},
+			},
+		}
+		if err := pred(oldPod); err == nil {
+			t.Errorf("expected DaemonSet pod at old revision hash to fail update check")
+		}
+	})
+
+	t.Run("non-rolling controllers return nil predicate", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			obj  runtime.Object
+		}{
+			{"job", func() runtime.Object {
+				j := job.DeepCopy()
+				j.TypeMeta = metav1.TypeMeta{APIVersion: "batch/v1", Kind: "Job"}
+				return j
+			}()},
+			{"replicationcontroller", func() runtime.Object {
+				rc := replicationcontroller.DeepCopy()
+				rc.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "ReplicationController"}
+				return rc
+			}()},
+			{"replicaset", func() runtime.Object {
+				rs := replicaset.DeepCopy()
+				rs.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "ReplicaSet"}
+				return rs
+			}()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pred, err := runtimeobjects.GetIsPodUpdatedPredicateFromRuntimeObject(toUnstructuredViaJSON(t, tc.obj), nil)
+				if err != nil {
+					t.Fatalf("unexpected error for %s: %v", tc.name, err)
+				}
+				if pred != nil {
+					t.Errorf("expected nil predicate for %s, got non-nil", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("unsupported kind and missing history return error", func(t *testing.T) {
+		podObj := &corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}}
+		if _, err := runtimeobjects.GetIsPodUpdatedPredicateFromRuntimeObject(toUnstructuredViaJSON(t, podObj), nil); err == nil {
+			t.Errorf("expected error for unsupported kind Pod")
+		}
+
+		deploy := deployment.DeepCopy()
+		deploy.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}
+		if _, err := runtimeobjects.GetIsPodUpdatedPredicateFromRuntimeObject(toUnstructuredViaJSON(t, deploy), nil); err == nil {
+			t.Errorf("expected error when history lookup is nil for Deployment")
+		}
+	})
+}
+
+func TestValidatePodUpdateCheckKindAndRevisionHistory(t *testing.T) {
+	tests := []struct {
+		kind             string
+		wantErr          bool
+		wantNeedsHistory bool
+	}{
+		{kind: "Deployment"},
+		{kind: "StatefulSet", wantNeedsHistory: true},
+		{kind: "DaemonSet", wantNeedsHistory: true},
+		{kind: "Job"},
+		{kind: "ReplicationController"},
+		{kind: "ReplicaSet"},
+		{kind: "Pod", wantErr: true},
+		{kind: "Widget", wantErr: true},
+		{kind: "", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		err := runtimeobjects.ValidatePodUpdateCheckKind(tc.kind)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("ValidatePodUpdateCheckKind(%q) error = %v, wantErr %v", tc.kind, err, tc.wantErr)
+		}
+		if got := runtimeobjects.NeedsControllerRevisionHistory(tc.kind); got != tc.wantNeedsHistory {
+			t.Errorf("NeedsControllerRevisionHistory(%q) = %v, want %v", tc.kind, got, tc.wantNeedsHistory)
+		}
 	}
 }
 

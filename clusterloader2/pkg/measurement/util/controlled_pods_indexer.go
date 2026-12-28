@@ -77,7 +77,10 @@ func (p *ControlledPodsIndexer) GetIndexer() cache.Indexer {
 }
 
 // NewControlledPodsIndexer creates a new ControlledPodsIndexer instance.
-func NewControlledPodsIndexer(podsInformer coreinformers.PodInformer, rsInformer appsinformers.ReplicaSetInformer) (*ControlledPodsIndexer, error) {
+func NewControlledPodsIndexer(
+	podsInformer coreinformers.PodInformer,
+	rsInformer appsinformers.ReplicaSetInformer,
+) (*ControlledPodsIndexer, error) {
 	if err := podsInformer.Informer().AddIndexers(cache.Indexers{controllerUIDIndex: controllerUIDIndexFunc}); err != nil {
 		return nil, fmt.Errorf("failed to register indexer: %w", err)
 	}
@@ -89,7 +92,6 @@ func NewControlledPodsIndexer(podsInformer coreinformers.PodInformer, rsInformer
 		podsIndexer:       podsInformer.Informer().GetIndexer(),
 		podsSynced:        podsInformer.Informer().HasSynced,
 		rsIndexer:         rsIndexer,
-		rsSynced:          rsInformer.Informer().HasSynced,
 		rsPendingDeletion: make(map[types.UID]bool),
 	}
 
@@ -122,7 +124,7 @@ func NewControlledPodsIndexer(podsInformer coreinformers.PodInformer, rsInformer
 	if err != nil {
 		return nil, err
 	}
-	_, err = rsInformer.Informer().AddEventHandler(
+	rsReg, err := rsInformer.Informer().AddEventHandler(
 		cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj interface{}) {
 				if err := rsIndexer.Add(obj); err != nil {
@@ -148,6 +150,7 @@ func NewControlledPodsIndexer(podsInformer coreinformers.PodInformer, rsInformer
 	if err != nil {
 		return nil, err
 	}
+	cpi.rsSynced = rsReg.HasSynced
 
 	return cpi, nil
 }
@@ -211,6 +214,55 @@ func controllerUIDIndexFunc(obj interface{}) ([]string, error) {
 // WaitForCacheSync waits for all required informers to be initialized.
 func (p *ControlledPodsIndexer) WaitForCacheSync(ctx context.Context) bool {
 	return cache.WaitForNamedCacheSync("PodsIndexer", ctx.Done(), p.podsSynced, p.rsSynced)
+}
+
+// ReplicaSetByUID returns the cached ReplicaSet with the given UID.
+func (p *ControlledPodsIndexer) ReplicaSetByUID(uid types.UID) (*appsv1.ReplicaSet, bool, error) {
+	obj, exists, err := p.rsIndexer.GetByKey(string(uid))
+	if err != nil || !exists {
+		return nil, exists, err
+	}
+	rs, ok := obj.(*appsv1.ReplicaSet)
+	if !ok {
+		return nil, false, fmt.Errorf("expected *appsv1.ReplicaSet; got: %T", obj)
+	}
+	return rs, true, nil
+}
+
+// ControllerRevisionsIndexer indexes ControllerRevisions by their controller OwnerReference UID.
+type ControllerRevisionsIndexer struct {
+	crIndexer cache.Indexer
+}
+
+// NewControllerRevisionsIndexer registers a controller UID index on crInformer
+// and returns a ControllerRevisionsIndexer backed by its cache.
+func NewControllerRevisionsIndexer(crInformer appsinformers.ControllerRevisionInformer) (*ControllerRevisionsIndexer, error) {
+	if err := crInformer.Informer().AddIndexers(cache.Indexers{controllerUIDIndex: controllerUIDIndexFunc}); err != nil {
+		return nil, fmt.Errorf("failed to register controllerRevision indexer: %w", err)
+	}
+
+	return &ControllerRevisionsIndexer{
+		crIndexer: crInformer.Informer().GetIndexer(),
+	}, nil
+}
+
+// ControllerRevisionsControlledBy returns ControllerRevisions whose controller OwnerReference matches uid.
+func (c *ControllerRevisionsIndexer) ControllerRevisionsControlledBy(uid types.UID) ([]*appsv1.ControllerRevision, error) {
+	objs, err := c.crIndexer.ByIndex(controllerUIDIndex, string(uid))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get controllerrevisions controlled by %v: %w", uid, err)
+	}
+
+	revs := make([]*appsv1.ControllerRevision, 0, len(objs))
+	for _, obj := range objs {
+		rev, ok := obj.(*appsv1.ControllerRevision)
+		if !ok {
+			return nil, fmt.Errorf("expected *appsv1.ControllerRevision; got: %T", obj)
+		}
+		revs = append(revs, rev)
+	}
+
+	return revs, nil
 }
 
 // PodsControlledBy returns pods controlled by a given controller object.

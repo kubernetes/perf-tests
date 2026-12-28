@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
 )
 
 const (
@@ -362,4 +363,70 @@ func TestControlledPodsIndexer_PodsControlledBy_PodUpdateUID(t *testing.T) {
 	if exists {
 		t.Errorf("expected replicaSet to be deleted in store at this point, but exists=%v", exists)
 	}
+}
+
+func TestControlledPodsIndexer_ReplicaSetByUID(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	fakeClient := fake.NewSimpleClientset(deployment, replicaSet1)
+	p, err := newMockedControlledPodsIndexer(ctx, t, fakeClient)
+	if err != nil {
+		t.Fatalf("failed to create ControlledPodsIndexer instance: %v", err)
+	}
+
+	gotRS, exists, err := p.ReplicaSetByUID(replicaSet1.UID)
+	if err != nil || !exists {
+		t.Fatalf("ReplicaSetByUID(%q) = (%v, %v, %v), want exists=true", replicaSet1.UID, gotRS, exists, err)
+	}
+	assert.Equal(t, replicaSet1.Name, gotRS.Name)
+
+	_, exists, err = p.ReplicaSetByUID(types.UID("missing-uid"))
+	if err != nil || exists {
+		t.Fatalf("ReplicaSetByUID(missing) = (_, %v, %v), want exists=false", exists, err)
+	}
+}
+
+func TestControllerRevisionsIndexer_ControllerRevisionsControlledBy(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rev1 := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "daemonset-1-rev1",
+			Namespace: ns1,
+			UID:       types.UID("rev-uid-1"),
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(daemonset, daemonsetKind),
+			},
+		},
+		Revision: 1,
+	}
+	otherRev := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "other-rev",
+			Namespace: ns1,
+			UID:       types.UID("rev-uid-2"),
+		},
+		Revision: 1,
+	}
+
+	fakeClient := fake.NewSimpleClientset(daemonset, rev1, otherRev)
+	informerFactory := informers.NewSharedInformerFactory(fakeClient, 0 /* resyncPeriod */)
+	crInformer := informerFactory.Apps().V1().ControllerRevisions()
+	crIndexer, err := NewControllerRevisionsIndexer(crInformer)
+	if err != nil {
+		t.Fatalf("failed to create ControllerRevisionsIndexer instance: %v", err)
+	}
+
+	informerFactory.Start(ctx.Done())
+	if !cache.WaitForCacheSync(ctx.Done(), crInformer.Informer().HasSynced) {
+		t.Fatalf("failed to sync controllerRevisions informer")
+	}
+
+	gotRevs, err := crIndexer.ControllerRevisionsControlledBy(daemonset.UID)
+	if err != nil {
+		t.Fatalf("ControllerRevisionsControlledBy(%q) error = %v", daemonset.UID, err)
+	}
+	assert.ElementsMatch(t, []*appsv1.ControllerRevision{rev1}, gotRevs)
 }

@@ -18,6 +18,7 @@ package runtimeobjects
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"sync"
@@ -80,67 +81,243 @@ func GetResourceVersionFromRuntimeObject(obj runtime.Object) (uint64, error) {
 	return strconv.ParseUint(version, 10, 64)
 }
 
-// GetIsPodUpdatedPredicateFromRuntimeObject returns a func(*corev1.Pod) bool predicate
-// that can be used to check if given pod represents the desired state of pod.
-func GetIsPodUpdatedPredicateFromRuntimeObject(obj runtime.Object) (func(*corev1.Pod) error, error) {
-	switch typed := obj.(type) {
-	case *unstructured.Unstructured:
-		return getIsPodUpdatedPodPredicateFromUnstructured(typed)
+// ControllerHistoryLookup provides access to ReplicaSets and ControllerRevisions
+// owned by workload controllers.
+type ControllerHistoryLookup interface {
+	ReplicaSetByUID(uid types.UID) (*appsv1.ReplicaSet, bool, error)
+	ControllerRevisionsControlledBy(uid types.UID) ([]*appsv1.ControllerRevision, error)
+}
+
+// ValidatePodUpdateCheckKind validates that kind is supported when
+// checkIfPodsAreUpdated is enabled.
+func ValidatePodUpdateCheckKind(kind string) error {
+	switch kind {
+	case "Deployment", "StatefulSet", "DaemonSet", "Job", "ReplicationController", "ReplicaSet":
+		return nil
 	default:
+		return goerrors.Errorf("unsupported kind %q when getting updated pod predicate; set checkIfPodsAreUpdated=false for custom controllers", kind)
+	}
+}
+
+// NeedsControllerRevisionHistory reports whether pod update checks for kind
+// require watching apps/v1 ControllerRevisions.
+func NeedsControllerRevisionHistory(kind string) bool {
+	switch kind {
+	case "StatefulSet", "DaemonSet":
+		return true
+	default:
+		return false
+	}
+}
+
+// GetIsPodUpdatedPredicateFromRuntimeObject returns a predicate checking whether
+// a pod matches the controller's current template, or nil for non-rolling
+// controllers (Job, ReplicationController, standalone ReplicaSet) where
+// checkIfPodsAreUpdated checks pod readiness without template comparison.
+func GetIsPodUpdatedPredicateFromRuntimeObject(obj runtime.Object, history ControllerHistoryLookup) (func(*corev1.Pod) error, error) {
+	unstructuredObj, ok := obj.(*unstructured.Unstructured)
+	if !ok {
 		return nil, goerrors.Errorf("unsupported kind when getting updated pod predicate: %v", obj)
+	}
+
+	kind := unstructuredObj.GetKind()
+	if err := ValidatePodUpdateCheckKind(kind); err != nil {
+		return nil, err
+	}
+
+	switch kind {
+	case "Deployment":
+		return deploymentPodUpdatedPredicate(unstructuredObj, history)
+	case "StatefulSet":
+		return controllerRevisionPodUpdatedPredicate(unstructuredObj, history, appsv1.StatefulSetRevisionLabel, func(rev *appsv1.ControllerRevision) string {
+			return rev.Name
+		})
+	case "DaemonSet":
+		return controllerRevisionPodUpdatedPredicate(unstructuredObj, history, appsv1.DefaultDaemonSetUniqueLabelKey, daemonSetRevisionHash)
+	case "Job", "ReplicationController", "ReplicaSet":
+		// Job pod templates are immutable; ReplicationController and standalone
+		// ReplicaSet do not roll existing pods on template updates, so
+		// checkIfPodsAreUpdated=true treats their owned pods as readiness-only.
+		return nil, nil
+	default:
+		return nil, goerrors.Errorf("unhandled kind %q when getting updated pod predicate", kind)
 	}
 }
 
 // Auxiliary error type for lazy evaluation of gocmp.Diff which is known to be
 // computationally expensive.
-type lazySpecDiffError struct {
-	templateSpec corev1.PodSpec
-	podSpec      corev1.PodSpec
+type lazyTemplateDiffError struct {
+	want corev1.PodTemplateSpec
+	got  corev1.PodTemplateSpec
 }
 
-func (lsde *lazySpecDiffError) Error() string {
-	return fmt.Sprintf("Not matching templates, diff: %v", gocmp.Diff(lsde.templateSpec, lsde.podSpec))
+func (e *lazyTemplateDiffError) Error() string {
+	return fmt.Sprintf("Not matching templates, diff: %v", gocmp.Diff(e.want, e.got))
 }
 
-type podCacheKey struct {
+type revisionCacheKey struct {
 	uid types.UID
 	rv  string
 }
 
-func getIsPodUpdatedPodPredicateFromUnstructured(obj *unstructured.Unstructured) (func(_ *corev1.Pod) error, error) {
+func podTemplateFromUnstructured(obj *unstructured.Unstructured) (corev1.PodTemplateSpec, error) {
 	templateMap, ok, err := unstructured.NestedMap(obj.UnstructuredContent(), "spec", "template")
 	if err != nil {
-		return nil, goerrors.Errorf("failed to get pod template: %v", err)
+		return corev1.PodTemplateSpec{}, goerrors.Errorf("failed to get pod template: %v", err)
 	}
 	if !ok {
-		return nil, goerrors.Errorf("spec.template is not set in object %v", obj.UnstructuredContent())
-	}
-	template := corev1.PodTemplateSpec{}
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(templateMap, &template); err != nil {
-		return nil, goerrors.Errorf("failed to parse spec.template as v1.PodTemplateSpec")
+		return corev1.PodTemplateSpec{}, goerrors.Errorf("spec.template is not set in object %v", obj.UnstructuredContent())
 	}
 
-	cache := make(map[podCacheKey]error)
+	var template corev1.PodTemplateSpec
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(templateMap, &template); err != nil {
+		return corev1.PodTemplateSpec{}, goerrors.Errorf("failed to parse spec.template as v1.PodTemplateSpec: %v", err)
+	}
+	return template, nil
+}
+
+func stripDeploymentHash(t corev1.PodTemplateSpec) corev1.PodTemplateSpec {
+	tCopy := *t.DeepCopy()
+	delete(tCopy.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	return tCopy
+}
+
+func deploymentPodUpdatedPredicate(obj *unstructured.Unstructured, history ControllerHistoryLookup) (func(*corev1.Pod) error, error) {
+	if history == nil {
+		return nil, goerrors.Errorf("controller history lookup is required for Deployment")
+	}
+	template, err := podTemplateFromUnstructured(obj)
+	if err != nil {
+		return nil, err
+	}
+	wantTemplate := stripDeploymentHash(template)
+	deployUID := obj.GetUID()
+
+	cache := make(map[revisionCacheKey]error)
 	var mu sync.Mutex
 
 	return func(pod *corev1.Pod) error {
-		key := podCacheKey{uid: pod.UID, rv: pod.ResourceVersion}
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil || owner.Kind != "ReplicaSet" {
+			return fmt.Errorf("pod %s/%s is not controlled by a ReplicaSet", pod.Namespace, pod.Name)
+		}
+
+		rs, exists, err := history.ReplicaSetByUID(owner.UID)
+		if err != nil {
+			return fmt.Errorf("failed to look up ReplicaSet %s: %w", owner.Name, err)
+		}
+		if !exists {
+			return fmt.Errorf("owner ReplicaSet %s (%s) not found in cache", owner.Name, owner.UID)
+		}
+
+		rsOwner := metav1.GetControllerOf(rs)
+		if rsOwner == nil || rsOwner.UID != deployUID {
+			return fmt.Errorf("ReplicaSet %s/%s is not controlled by Deployment %s/%s", rs.Namespace, rs.Name, obj.GetNamespace(), obj.GetName())
+		}
+
+		key := revisionCacheKey{uid: rs.UID, rv: rs.ResourceVersion}
 		mu.Lock()
-		if cachedErr, exists := cache[key]; exists {
+		if cachedErr, ok := cache[key]; ok {
 			mu.Unlock()
 			return cachedErr
 		}
 		mu.Unlock()
 
-		var err error
-		if !equality.Semantic.DeepDerivative(template.Spec, pod.Spec) {
-			err = &lazySpecDiffError{template.Spec, pod.Spec}
+		gotTemplate := stripDeploymentHash(rs.Spec.Template)
+		var matchErr error
+		if !equality.Semantic.DeepEqual(gotTemplate, wantTemplate) {
+			matchErr = &lazyTemplateDiffError{want: wantTemplate, got: gotTemplate}
 		}
 
 		mu.Lock()
-		cache[key] = err
+		cache[key] = matchErr
 		mu.Unlock()
-		return err
+		return matchErr
+	}, nil
+}
+
+func daemonSetRevisionHash(rev *appsv1.ControllerRevision) string {
+	if hash := rev.Labels[appsv1.DefaultDaemonSetUniqueLabelKey]; hash != "" {
+		return hash
+	}
+	return rev.Name
+}
+
+func podTemplateFromControllerRevision(rev *appsv1.ControllerRevision) (corev1.PodTemplateSpec, error) {
+	if len(rev.Data.Raw) == 0 {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("ControllerRevision %s/%s has empty data", rev.Namespace, rev.Name)
+	}
+	var patch struct {
+		Spec struct {
+			Template corev1.PodTemplateSpec `json:"template"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(rev.Data.Raw, &patch); err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
+	return patch.Spec.Template, nil
+}
+
+func controllerRevisionPodUpdatedPredicate(
+	obj *unstructured.Unstructured,
+	history ControllerHistoryLookup,
+	podLabelKey string,
+	revisionHash func(*appsv1.ControllerRevision) string,
+) (func(*corev1.Pod) error, error) {
+	if history == nil {
+		return nil, goerrors.Errorf("controller history lookup is required for %s", obj.GetKind())
+	}
+	template, err := podTemplateFromUnstructured(obj)
+	if err != nil {
+		return nil, err
+	}
+	ownerUID := obj.GetUID()
+
+	cache := make(map[revisionCacheKey]error)
+	var mu sync.Mutex
+
+	return func(pod *corev1.Pod) error {
+		podHash := pod.Labels[podLabelKey]
+		if podHash == "" {
+			return fmt.Errorf("pod %s/%s is missing revision label %q", pod.Namespace, pod.Name, podLabelKey)
+		}
+
+		revs, err := history.ControllerRevisionsControlledBy(ownerUID)
+		if err != nil {
+			return fmt.Errorf("failed to list ControllerRevisions for %s %s/%s: %w", obj.GetKind(), obj.GetNamespace(), obj.GetName(), err)
+		}
+
+		var rev *appsv1.ControllerRevision
+		for _, candidate := range revs {
+			if revisionHash(candidate) == podHash {
+				rev = candidate
+				break
+			}
+		}
+		if rev == nil {
+			return fmt.Errorf("no ControllerRevision matching %s=%q found for %s %s/%s", podLabelKey, podHash, obj.GetKind(), obj.GetNamespace(), obj.GetName())
+		}
+
+		key := revisionCacheKey{uid: rev.UID, rv: rev.ResourceVersion}
+		mu.Lock()
+		if cachedErr, ok := cache[key]; ok {
+			mu.Unlock()
+			return cachedErr
+		}
+		mu.Unlock()
+
+		revTemplate, err := podTemplateFromControllerRevision(rev)
+		var matchErr error
+		if err != nil {
+			matchErr = fmt.Errorf("failed to decode template from ControllerRevision %s/%s: %w", rev.Namespace, rev.Name, err)
+		} else if !equality.Semantic.DeepEqual(revTemplate, template) {
+			matchErr = &lazyTemplateDiffError{want: template, got: revTemplate}
+		}
+
+		mu.Lock()
+		cache[key] = matchErr
+		mu.Unlock()
+		return matchErr
 	}, nil
 }
 

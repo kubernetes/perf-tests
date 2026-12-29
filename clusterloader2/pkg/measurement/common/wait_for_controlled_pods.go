@@ -25,10 +25,12 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
@@ -63,7 +65,12 @@ const (
 	waitForControlledPodsWorkers = 1
 )
 
-var podIndexerFactory = &sharedPodIndexerFactory{}
+var (
+	podIndexerFactory                = &sharedPodIndexerFactory{}
+	controllerRevisionIndexerFactory = &sharedControllerRevisionIndexerFactory{
+		syncTimeout: informerSyncTimeout,
+	}
+)
 
 func init() {
 	if err := measurement.Register(waitForControlledPodsRunningName, createWaitForControlledPodsRunningMeasurement); err != nil {
@@ -101,6 +108,63 @@ func (s *sharedPodIndexerFactory) start(c clientset.Interface) (*measurementutil
 	return podsIndexer, nil
 }
 
+type sharedControllerRevisionIndexerFactory struct {
+	lock        sync.Mutex
+	crIndexer   *measurementutil.ControllerRevisionsIndexer
+	stopCh      chan struct{}
+	syncTimeout time.Duration
+}
+
+func (s *sharedControllerRevisionIndexerFactory) ControllerRevisionsIndexer(c clientset.Interface) (*measurementutil.ControllerRevisionsIndexer, error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	if s.crIndexer != nil {
+		return s.crIndexer, nil
+	}
+
+	timeout := s.syncTimeout
+	if timeout == 0 {
+		timeout = informerSyncTimeout
+	}
+
+	informerFactory := informers.NewSharedInformerFactoryWithOptions(c, 0, informers.WithTransform(informer.TrimManagedFields))
+	crInformer := informerFactory.Apps().V1().ControllerRevisions()
+	crIndexer, err := measurementutil.NewControllerRevisionsIndexer(crInformer)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize controllerRevisionsIndexer: %w", err)
+	}
+
+	stopCh := make(chan struct{})
+	if err := informer.StartAndSync(crInformer.Informer(), stopCh, timeout); err != nil {
+		close(stopCh)
+		return nil, fmt.Errorf("failed to sync controllerRevisions informer: %w", err)
+	}
+
+	s.crIndexer = crIndexer
+	s.stopCh = stopCh
+	return s.crIndexer, nil
+}
+
+type controllerHistory struct {
+	podsIndexer *measurementutil.ControlledPodsIndexer
+	crIndexer   *measurementutil.ControllerRevisionsIndexer
+}
+
+func (h controllerHistory) ReplicaSetByUID(uid types.UID) (*appsv1.ReplicaSet, bool, error) {
+	if h.podsIndexer == nil {
+		return nil, false, fmt.Errorf("pods indexer is not initialized")
+	}
+	return h.podsIndexer.ReplicaSetByUID(uid)
+}
+
+func (h controllerHistory) ControllerRevisionsControlledBy(uid types.UID) ([]*appsv1.ControllerRevision, error) {
+	if h.crIndexer == nil {
+		return nil, fmt.Errorf("controllerRevisions indexer is not initialized")
+	}
+	return h.crIndexer.ControllerRevisionsControlledBy(uid)
+}
+
 func createWaitForControlledPodsRunningMeasurement() measurement.Measurement {
 	return &waitForControlledPodsRunningMeasurement{
 		selector:   util.NewObjectSelector(),
@@ -133,7 +197,9 @@ type waitForControlledPodsRunningMeasurement struct {
 	checkIfPodsAreUpdated bool
 	// podsIndexer is an indexer propagated via informers observing
 	// changes of all pods in the whole cluster.
-	podsIndexer *measurementutil.ControlledPodsIndexer
+	podsIndexer         *measurementutil.ControlledPodsIndexer
+	crIndexer           *measurementutil.ControllerRevisionsIndexer
+	informerSyncTimeout time.Duration
 }
 
 type failedPod struct {
@@ -236,11 +302,17 @@ func (w *waitForControlledPodsRunningMeasurement) Execute(config *measurement.Co
 
 // Dispose cleans up after the measurement.
 func (w *waitForControlledPodsRunningMeasurement) Dispose() {
+	w.lock.Lock()
 	if !w.isRunning {
+		w.lock.Unlock()
 		return
 	}
 	w.isRunning = false
-	close(w.stopCh)
+	stopCh := w.stopCh
+	w.stopCh = nil
+	w.lock.Unlock()
+
+	close(stopCh)
 	w.queue.Stop()
 	w.lock.Lock()
 	defer w.lock.Unlock()
@@ -253,10 +325,14 @@ func (*waitForControlledPodsRunningMeasurement) String() string {
 }
 
 func (w *waitForControlledPodsRunningMeasurement) start() error {
+	w.lock.Lock()
 	if w.isRunning {
+		w.lock.Unlock()
 		klog.V(2).Infof("%v: wait for controlled pods measurement already running", w)
 		return nil
 	}
+	w.lock.Unlock()
+
 	klog.V(2).Infof("%v: starting wait for controlled pods measurement...", w)
 	gv, err := schema.ParseGroupVersion(w.apiVersion)
 	if err != nil {
@@ -265,13 +341,32 @@ func (w *waitForControlledPodsRunningMeasurement) start() error {
 	gvk := gv.WithKind(w.kind)
 	w.gvr, _ = meta.UnsafeGuessKindToResource(gvk)
 
-	w.isRunning = true
-	w.stopCh = make(chan struct{})
-	podsIndexer, err := podIndexerFactory.PodsIndexer(w.clusterFramework.GetClientSets().GetClient())
+	if w.checkIfPodsAreUpdated {
+		if err := runtimeobjects.ValidatePodUpdateCheckKind(w.kind); err != nil {
+			return err
+		}
+	}
+
+	typedClient := w.clusterFramework.GetClientSets().GetClient()
+	podsIndexer, err := podIndexerFactory.PodsIndexer(typedClient)
 	if err != nil {
 		return err
 	}
 	w.podsIndexer = podsIndexer
+
+	if w.checkIfPodsAreUpdated && runtimeobjects.NeedsControllerRevisionHistory(w.kind) {
+		crIndexer, err := controllerRevisionIndexerFactory.ControllerRevisionsIndexer(typedClient)
+		if err != nil {
+			return err
+		}
+		w.crIndexer = crIndexer
+	}
+
+	stopCh := make(chan struct{})
+	w.lock.Lock()
+	w.isRunning = true
+	w.stopCh = stopCh
+	w.lock.Unlock()
 
 	i := informer.NewDynamicInformer(
 		w.clusterFramework.GetDynamicClients().GetClient(),
@@ -284,7 +379,22 @@ func (w *waitForControlledPodsRunningMeasurement) start() error {
 			w.queue.Add(&f)
 		},
 	)
-	return informer.StartAndSync(i, w.stopCh, informerSyncTimeout)
+
+	syncTimeout := w.informerSyncTimeout
+	if syncTimeout == 0 {
+		syncTimeout = informerSyncTimeout
+	}
+	if err := informer.StartAndSync(i, stopCh, syncTimeout); err != nil {
+		close(stopCh)
+		w.lock.Lock()
+		w.isRunning = false
+		w.stopCh = nil
+		w.checkerMap.Dispose()
+		w.lock.Unlock()
+		return err
+	}
+
+	return nil
 }
 
 func (w *waitForControlledPodsRunningMeasurement) gather(syncTimeout time.Duration) ([]failedPod, error) {
@@ -575,8 +685,12 @@ func (w *waitForControlledPodsRunningMeasurement) waitForRuntimeObject(obj runti
 		return nil, err
 	}
 	var isPodUpdated func(*v1.Pod) error
-	if w.checkIfPodsAreUpdated {
-		isPodUpdated, err = runtimeobjects.GetIsPodUpdatedPredicateFromRuntimeObject(obj)
+	if w.checkIfPodsAreUpdated && !isDeleted {
+		history := controllerHistory{
+			podsIndexer: w.podsIndexer,
+			crIndexer:   w.crIndexer,
+		}
+		isPodUpdated, err = runtimeobjects.GetIsPodUpdatedPredicateFromRuntimeObject(obj, history)
 		if err != nil {
 			return nil, err
 		}

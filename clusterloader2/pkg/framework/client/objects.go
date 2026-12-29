@@ -18,6 +18,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -34,6 +35,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/mergepatch"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/version"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/gengo/namer"
@@ -59,15 +62,16 @@ const (
 	pluralException = "endpoints"
 )
 
+var defaultRetryBackoff = wait.Backoff{
+	Duration: retryBackoffInitialDuration,
+	Factor:   retryBackoffFactor,
+	Jitter:   retryBackoffJitter,
+	Steps:    retryBackoffSteps,
+}
+
 // RetryWithExponentialBackOff a utility for retrying the given function with exponential backoff.
 func RetryWithExponentialBackOff(fn wait.ConditionFunc) error {
-	backoff := wait.Backoff{
-		Duration: retryBackoffInitialDuration,
-		Factor:   retryBackoffFactor,
-		Jitter:   retryBackoffJitter,
-		Steps:    retryBackoffSteps,
-	}
-	return wait.ExponentialBackoff(backoff, fn)
+	return wait.ExponentialBackoff(defaultRetryBackoff, fn)
 }
 
 // IsRetryableAPIError verifies whether the error is retryable.
@@ -101,14 +105,15 @@ func isResourceQuotaConflictError(err error) bool {
 
 // IsRetryableNetError determines whether the error is a retryable net error.
 func IsRetryableNetError(err error) bool {
-	if netError, ok := err.(net.Error); ok {
-		return netError.Temporary() || netError.Timeout()
+	if err == nil {
+		return false
 	}
-
-	if err.Error() == http2ClientConnectionLostErr {
+	var netError net.Error
+	if errors.As(err, &netError) && (netError.Temporary() || netError.Timeout()) {
 		return true
 	}
-	return false
+
+	return strings.Contains(err.Error(), http2ClientConnectionLostErr)
 }
 
 // APICallOptions describes how api call errors should be treated, i.e. which errors should be
@@ -159,6 +164,29 @@ func RetryFunction(f func() error, options ...*APICallOptions) wait.ConditionFun
 		}
 		return false, err
 	}
+}
+
+// GetServerVersion retrieves the server's version with retries.
+func GetServerVersion(c discovery.ServerVersionInterface, options ...*APICallOptions) (*version.Info, error) {
+	return getServerVersion(c, defaultRetryBackoff, options...)
+}
+
+func getServerVersion(c discovery.ServerVersionInterface, backoff wait.Backoff, options ...*APICallOptions) (*version.Info, error) {
+	var serverVersion *version.Info
+	var lastErr error
+	getFunc := func() error {
+		var err error
+		serverVersion, err = c.ServerVersion()
+		lastErr = err
+		return err
+	}
+	if err := wait.ExponentialBackoff(backoff, RetryFunction(getFunc, options...)); err != nil {
+		if lastErr != nil && !errors.Is(err, lastErr) {
+			return nil, fmt.Errorf("%w: %w", err, lastErr)
+		}
+		return nil, err
+	}
+	return serverVersion, nil
 }
 
 // ListPodsWithOptions lists the pods using the provided options.

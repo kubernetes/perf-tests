@@ -17,13 +17,19 @@ limitations under the License.
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/version"
 )
 
 func TestIsResourceQuotaError(t *testing.T) {
@@ -107,9 +113,50 @@ func TestIsRetryableNetError(t *testing.T) {
 		want bool
 	}{
 		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+		{
 			name: "http2: client connection lost",
 			err:  errors.New("http2: client connection lost"),
 			want: true,
+		},
+		{
+			name: "url.Error wrapping http2: client connection lost",
+			err: &url.Error{
+				Op:  "Get",
+				URL: "https://apiserver/version",
+				Err: errors.New("http2: client connection lost"),
+			},
+			want: true,
+		},
+		{
+			name: "wrapped url.Error with http2: client connection lost",
+			err: fmt.Errorf("request failed: %w", &url.Error{
+				Op:  "Get",
+				URL: "https://apiserver/version",
+				Err: errors.New("http2: client connection lost"),
+			}),
+			want: true,
+		},
+		{
+			name: "url.Error wrapping context.DeadlineExceeded",
+			err: &url.Error{
+				Op:  "Get",
+				URL: "https://apiserver/version",
+				Err: context.DeadlineExceeded,
+			},
+			want: true,
+		},
+		{
+			name: "url.Error wrapping non-retryable error",
+			err: &url.Error{
+				Op:  "Get",
+				URL: "https://apiserver/version",
+				Err: errors.New("http2: some other error"),
+			},
+			want: false,
 		},
 		{
 			name: "http2: some other error",
@@ -124,6 +171,119 @@ func TestIsRetryableNetError(t *testing.T) {
 			}
 		})
 	}
+}
+
+type fakeServerVersionClient struct {
+	errs   []error
+	result *version.Info
+	calls  int
+}
+
+func (f *fakeServerVersionClient) ServerVersion() (*version.Info, error) {
+	idx := f.calls
+	f.calls++
+	if idx < len(f.errs) && f.errs[idx] != nil {
+		return nil, f.errs[idx]
+	}
+	return f.result, nil
+}
+
+func TestGetServerVersion(t *testing.T) {
+	wantVersion := &version.Info{Major: "1", Minor: "37", GitVersion: "v1.37.0"}
+	http2LostErr := &url.Error{
+		Op:  "Get",
+		URL: "https://apiserver/version",
+		Err: errors.New("http2: client connection lost"),
+	}
+	eofErr := &url.Error{
+		Op:  "Get",
+		URL: "https://apiserver/version",
+		Err: io.EOF,
+	}
+	permanentErr := apierrs.NewForbidden(schema.GroupResource{Resource: "version"}, "", errors.New("forbidden"))
+
+	t.Run("succeeds on first attempt", func(t *testing.T) {
+		fc := &fakeServerVersionClient{result: wantVersion}
+		got, err := GetServerVersion(fc)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if diff := cmp.Diff(wantVersion, got); diff != "" {
+			t.Errorf("version mismatch (-want +got):\n%s", diff)
+		}
+		if fc.calls != 1 {
+			t.Errorf("calls = %d, want 1", fc.calls)
+		}
+	})
+
+	t.Run("retries transient http2 client connection lost", func(t *testing.T) {
+		fc := &fakeServerVersionClient{
+			errs:   []error{http2LostErr},
+			result: wantVersion,
+		}
+		got, err := GetServerVersion(fc)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if diff := cmp.Diff(wantVersion, got); diff != "" {
+			t.Errorf("version mismatch (-want +got):\n%s", diff)
+		}
+		if fc.calls != 2 {
+			t.Errorf("calls = %d, want 2", fc.calls)
+		}
+	})
+
+	t.Run("retries transient EOF", func(t *testing.T) {
+		fc := &fakeServerVersionClient{
+			errs:   []error{eofErr},
+			result: wantVersion,
+		}
+		got, err := GetServerVersion(fc)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if diff := cmp.Diff(wantVersion, got); diff != "" {
+			t.Errorf("version mismatch (-want +got):\n%s", diff)
+		}
+		if fc.calls != 2 {
+			t.Errorf("calls = %d, want 2", fc.calls)
+		}
+	})
+
+	t.Run("fails immediately on non-retryable error", func(t *testing.T) {
+		fc := &fakeServerVersionClient{
+			errs:   []error{permanentErr},
+			result: wantVersion,
+		}
+		_, err := GetServerVersion(fc)
+		if !errors.Is(err, permanentErr) {
+			t.Fatalf("got error %v, want %v", err, permanentErr)
+		}
+		if fc.calls != 1 {
+			t.Errorf("calls = %d, want 1", fc.calls)
+		}
+	})
+
+	t.Run("returns timeout and last error when retries exhausted", func(t *testing.T) {
+		fc := &fakeServerVersionClient{
+			errs: []error{http2LostErr, http2LostErr, http2LostErr},
+		}
+		fastBackoff := wait.Backoff{
+			Duration: time.Millisecond,
+			Factor:   1,
+			Steps:    3,
+		}
+		_, err := getServerVersion(fc, fastBackoff)
+		if !errors.Is(err, wait.ErrWaitTimeout) {
+			t.Errorf("got error %v, want wait.ErrWaitTimeout", err)
+		}
+		if !errors.Is(err, http2LostErr) {
+			t.Errorf("got error %v, want wrapped %v", err, http2LostErr)
+		}
+		if fc.calls != 3 {
+			t.Errorf("calls = %d, want 3", fc.calls)
+		}
+	})
 }
 
 func TestKindPluralization(t *testing.T) {

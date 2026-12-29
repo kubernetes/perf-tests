@@ -20,12 +20,15 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
@@ -34,6 +37,7 @@ import (
 	"k8s.io/perf-tests/clusterloader2/pkg/measurement"
 	measurementutil "k8s.io/perf-tests/clusterloader2/pkg/measurement/util"
 	"k8s.io/perf-tests/clusterloader2/pkg/util"
+	netutils "k8s.io/utils/net"
 )
 
 /*
@@ -49,6 +53,7 @@ Target pods are all pods that have the specified label:
 The test is set up by this measurement, by creating the required resources,
 including the network policy enforcement latency test client pods that are
 measuring the latencies and generating metrics for them.
+On a dual-stack cluster, only the primary IP family of the cluster is tested.
 https://github.com/kubernetes/perf-tests/tree/master/network/tools/network-policy-enforcement-latency
 */
 
@@ -111,6 +116,8 @@ type networkPolicyEnforcementMeasurement struct {
 	// testClientNodeSelectorValue is value key for the node label on which the
 	// test client pods should run.
 	testClientNodeSelectorValue string
+	// isIPv6 is true if the primary IP family of the cluster is IPv6.
+	isIPv6 bool
 }
 
 // Execute - Available actions:
@@ -197,6 +204,14 @@ func (nps *networkPolicyEnforcementMeasurement) initializeMeasurement(config *me
 
 	nps.framework = config.ClusterFramework
 	nps.k8sClient = config.ClusterFramework.GetClientSets().GetClient()
+
+	// The kubernetes Service is single-stack in the primary IP family of the
+	// cluster.
+	svc, err := nps.k8sClient.CoreV1().Services(corev1.NamespaceDefault).Get(context.TODO(), "kubernetes", metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to get kubernetes Service: %v", err)
+	}
+	nps.isIPv6 = netutils.IsIPv6String(svc.Spec.ClusterIP)
 
 	namespaceList, err := nps.k8sClient.CoreV1().Namespaces().List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
@@ -357,24 +372,27 @@ func (nps *networkPolicyEnforcementMeasurement) createPolicyAllowAPIServer() err
 		return nil
 	}
 
-	// Get kube-apiserver IP address to allow connections to it from the test
+	// Get kube-apiserver IP addresses to allow connections to it from the test
 	// client pods. It's needed since network policies are denying connections
 	// with all endpoints that are not in the specified Labels / CIDR range.
-	endpoints, err := nps.k8sClient.CoreV1().Endpoints(corev1.NamespaceDefault).Get(context.TODO(), "kubernetes", metav1.GetOptions{})
+	endpointSlices, err := nps.k8sClient.DiscoveryV1().EndpointSlices(corev1.NamespaceDefault).List(context.TODO(), metav1.ListOptions{
+		LabelSelector: discoveryv1.LabelServiceName + "=kubernetes",
+	})
 	if err != nil {
-		return fmt.Errorf("failed to get kube-apiserver Endpoints object: %v", err)
+		return fmt.Errorf("failed to list kube-apiserver EndpointSlices: %v", err)
 	}
 
-	if len(endpoints.Subsets) == 0 || len(endpoints.Subsets[0].Addresses) == 0 {
-		return fmt.Errorf("kube-apiserver Endpoints object does not have an IP address")
+	kubeAPIServerCIDRs := getAPIServerCIDRs(endpointSlices.Items)
+	if len(kubeAPIServerCIDRs) == 0 {
+		return fmt.Errorf("kube-apiserver EndpointSlices do not have a ready IP address")
 	}
 
-	kubeAPIServerIP := endpoints.Subsets[0].Addresses[0].IP
 	templateMap := map[string]interface{}{
-		"Name":            policyName,
-		"Namespace":       nps.testClientNamespace,
-		"TestClientLabel": netPolicyTestClientName,
-		"kubeAPIServerIP": kubeAPIServerIP,
+		"Name":               policyName,
+		"Namespace":          nps.testClientNamespace,
+		"TestClientLabel":    netPolicyTestClientName,
+		"KubeAPIServerCIDRs": kubeAPIServerCIDRs,
+		"Ports":              getAPIServerPorts(endpointSlices.Items),
 	}
 
 	if err := nps.framework.ApplyTemplatedManifests(manifestsFS, policyEgressApiserverFilePath, templateMap); err != nil {
@@ -453,7 +471,7 @@ func (nps *networkPolicyEnforcementMeasurement) createLoadPolicies(config *measu
 
 	for nsIdx, ns := range nps.targetNamespaces {
 		octet := nsIdx % 256
-		baseCidr := fmt.Sprintf("10.0.%d.0/24", octet)
+		baseCidr := getBaseCIDR(octet, nps.isIPv6)
 
 		for depIdx := 0; depIdx < policiesPerNs; depIdx++ {
 			// This will be the same as "small-deployment-0".."small-deployment-50",
@@ -551,4 +569,52 @@ func (nps *networkPolicyEnforcementMeasurement) Dispose() {
 	if err := nps.cleanUp(); err != nil {
 		klog.Errorf("Failed to clean up, error: %v", err)
 	}
+}
+
+// getBaseCIDR returns the CIDR used by the load policies of a namespace.
+func getBaseCIDR(octet int, isIPv6 bool) string {
+	if isIPv6 {
+		// String() returns the canonical form, e.g. "fd00:10::/64" for octet 0.
+		return netip.MustParsePrefix(fmt.Sprintf("fd00:10:0:%x::/64", octet)).String()
+	}
+	return fmt.Sprintf("10.0.%d.0/24", octet)
+}
+
+// getAPIServerCIDRs returns a single-address CIDR for every ready
+// kube-apiserver endpoint address. A client can reach any of them through the
+// kubernetes Service.
+func getAPIServerCIDRs(endpointSlices []discoveryv1.EndpointSlice) []string {
+	var cidrs []string
+	for _, slice := range endpointSlices {
+		for _, endpoint := range slice.Endpoints {
+			if endpoint.Conditions.Ready != nil && !*endpoint.Conditions.Ready {
+				continue
+			}
+			for _, ip := range endpoint.Addresses {
+				cidr := ip + "/32"
+				if netutils.IsIPv6String(ip) {
+					cidr = ip + "/128"
+				}
+				if !slices.Contains(cidrs, cidr) {
+					cidrs = append(cidrs, cidr)
+				}
+			}
+		}
+	}
+	return cidrs
+}
+
+// getAPIServerPorts returns the ports to allow to kube-apiserver: 443 and 80,
+// and the ports of the kube-apiserver endpoints. Network policies match the
+// endpoint port, which can differ from the kubernetes Service port.
+func getAPIServerPorts(endpointSlices []discoveryv1.EndpointSlice) []int32 {
+	ports := []int32{443, 80}
+	for _, slice := range endpointSlices {
+		for _, port := range slice.Ports {
+			if port.Port != nil && !slices.Contains(ports, *port.Port) {
+				ports = append(ports, *port.Port)
+			}
+		}
+	}
+	return ports
 }

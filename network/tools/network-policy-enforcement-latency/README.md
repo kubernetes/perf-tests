@@ -12,6 +12,10 @@ enforcement latency for podand policy creation. They run a test based on the
 specified configuration, produce metrics, and then goes into an idle
 state. A test client pod has to be recreated to rerun the test.
 
+The test clients connect to the primary IP address of the target pods
+(`status.podIP`). On a dual-stack cluster, only the primary IP family of the
+cluster is tested.
+
 ### Pod creation reachability latency
 
 A test client pod should be running before deploying target pods.
@@ -147,15 +151,15 @@ pods to it.\
 This is needed because there will be Egress network policies affecting test
 client pods, which means all connections that are not specified in network
 policies will be denied.\
-Replace the `{{.kubeAPIServerIP}}` field in `permissions.yaml` file with the
-endpoint's IP address.
+Replace the `{{.kubeAPIServerCIDR}}` field in `permissions.yaml` file with the
+endpoint's IP address and a `/32` prefix for IPv4 or a `/128` prefix for IPv6.
 
 ```
-kubectl get endpoints --namespace default kubernetes
+kubectl get endpointslices --namespace default -l kubernetes.io/service-name=kubernetes
 
 Example output:
-NAME         ENDPOINTS       AGE
-kubernetes   10.26.0.2:443   1d
+NAME         ADDRESSTYPE   PORTS   ENDPOINTS   AGE
+kubernetes   IPv4          443     10.26.0.2   1d
 ```
 
 ### Pod creation reachability latency

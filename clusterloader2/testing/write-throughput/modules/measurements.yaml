@@ -348,9 +348,9 @@ steps:
       dimensions:
       - priority_level
       - flow_schema
-      - executed
+      - execute
       queries:
-      - query: histogram_quantile(0.99, sum by (priority_level, flow_schema, executed, le) (rate(apiserver_flowcontrol_request_wait_duration_seconds_bucket[1m])))
+      - query: histogram_quantile(0.99, sum by (priority_level, flow_schema, execute, le) (rate(apiserver_flowcontrol_request_wait_duration_seconds_bucket[1m])))
         aggregations:
         - Max
         - Perc99

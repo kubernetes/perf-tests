@@ -26,6 +26,7 @@ import (
 	"k8s.io/perf-tests/clusterloader2/pkg/config"
 	"k8s.io/perf-tests/clusterloader2/pkg/errors"
 	"k8s.io/perf-tests/clusterloader2/pkg/framework"
+	"k8s.io/perf-tests/clusterloader2/pkg/framework/client"
 )
 
 // dependencyManager manages all dependency executions.
@@ -112,7 +113,7 @@ func (dm *dependencyManager) setupSingleDependency(dep *api.Dependency) error {
 		ClusterLoaderConfig: dm.clusterLoaderConfig,
 	}
 
-	clusterVersion, err := dm.clusterFramework.GetDiscoveryClient().ServerVersion()
+	clusterVersion, err := client.GetServerVersion(dm.clusterFramework.GetDiscoveryClient())
 	if err != nil {
 		return fmt.Errorf("failed to get cluster version: %w", err)
 	}
@@ -162,7 +163,7 @@ func (dm *dependencyManager) teardownDependencyInstance(depInstance *dependencyI
 		ClusterLoaderConfig: dm.clusterLoaderConfig,
 	}
 
-	clusterVersion, err := dm.clusterFramework.GetDiscoveryClient().ServerVersion()
+	clusterVersion, err := client.GetServerVersion(dm.clusterFramework.GetDiscoveryClient())
 	if err != nil {
 		return fmt.Errorf("failed to get cluster version during teardown: %w", err)
 	}

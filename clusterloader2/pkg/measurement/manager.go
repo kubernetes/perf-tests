@@ -22,6 +22,7 @@ import (
 
 	"k8s.io/perf-tests/clusterloader2/pkg/config"
 	"k8s.io/perf-tests/clusterloader2/pkg/framework"
+	"k8s.io/perf-tests/clusterloader2/pkg/framework/client"
 )
 
 // measurementManager manages all measurement executions.
@@ -72,9 +73,9 @@ func (mm *measurementManager) Execute(methodName string, identifier string, para
 		ClusterLoaderConfig: mm.clusterLoaderConfig,
 	}
 
-	clusterVersion, err := mm.clusterFramework.GetDiscoveryClient().ServerVersion()
+	clusterVersion, err := client.GetServerVersion(mm.clusterFramework.GetDiscoveryClient())
 	if err != nil {
-		return fmt.Errorf("failed to get cluster version")
+		return fmt.Errorf("failed to get cluster version: %w", err)
 	}
 	config.ClusterVersion = *clusterVersion
 
